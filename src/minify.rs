@@ -22,12 +22,17 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 use crate::detect;
 use crate::json_scan::{self, Carry};
 #[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
@@ -53,12 +58,15 @@ pub fn minify_bytes_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonPars
     if bytes.is_empty() {
         return Ok(());
     }
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if json_scan::has_avx512_json() && detect::bmi2_popcnt() {
         // SAFETY: `has_avx512_json` and `bmi2_popcnt` verified AVX512F/BW/VL/VBMI2 + PCLMULQDQ + BMI1/2 + LZCNT + POPCNT.
         return unsafe { minify_avx512_into(bytes, out) };
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     {
         if json_scan::has_avx2_pclmulqdq() {
             // SAFETY: `has_avx2_pclmulqdq` verified AVX2 + PCLMULQDQ.
@@ -103,8 +111,10 @@ fn unterminated_string_err(bytes: &[u8]) -> JsonParseError {
 
 /// Write bytes of `[at..at+64)` selected by `keep` via trailing-zero bit iteration.
 #[cfg(any(
-    target_arch = "x86_64",
-    target_arch = "x86",
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
@@ -179,7 +189,7 @@ pub(crate) fn minify_scalar_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), 
     unsafe { finish_minify_tail(bytes, 0, Carry::default(), dst_base, dst_base, out) }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq,popcnt,bmi1,bmi2,lzcnt")]
 pub(crate) unsafe fn minify_avx512_into(
     bytes: &[u8],
@@ -321,7 +331,10 @@ pub(crate) unsafe fn minify_avx512_into(
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2,pclmulqdq")]
 pub(crate) unsafe fn minify_avx2_into(
     bytes: &[u8],
@@ -404,7 +417,10 @@ pub(crate) unsafe fn minify_avx2_into(
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
 pub(crate) unsafe fn minify_sse42_into(
     bytes: &[u8],
@@ -643,7 +659,7 @@ mod tests {
                 assert_eq!(got, want, "dispatched len={len}");
             }
 
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             if json_scan::has_avx512_json() && detect::bmi2_popcnt() {
                 let mut g512 = Vec::new();
                 let r512 = unsafe { minify_avx512_into(slice, &mut g512) };
@@ -653,7 +669,10 @@ mod tests {
                 }
             }
 
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+            #[cfg(all(
+                any(target_arch = "x86_64", target_arch = "x86"),
+                target_feature = "sse2"
+            ))]
             {
                 if json_scan::has_avx2_pclmulqdq() {
                     let mut g2 = Vec::new();

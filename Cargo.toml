@@ -7,7 +7,6 @@ authors = ["Dan Alec <danalec@gmail.com>"]
 license = "Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/danalec/jtanukison"
-homepage = "https://github.com/danalec/jtanukison"
 documentation = "https://docs.rs/jtanukison"
 description = "High-performance no_std + alloc SIMD JSON engine: compact tape, arena DOM, on-demand reader, JSON Pointer/JSONPath, serializer, minifier, and Tesla Valve NDJSON/pack layer"
 keywords = ["json", "simd", "no-std", "parser", "ndjson"]

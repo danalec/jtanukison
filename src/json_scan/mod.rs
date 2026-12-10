@@ -86,24 +86,36 @@
 
 use alloc::vec::Vec;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 pub(crate) mod avx2;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 mod avx512;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 mod sse42;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 mod wasm;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 pub use avx2::scan_avx2;
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub use avx512::scan_avx512;
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub use neon::scan_neon;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 pub use sse42::scan_sse42;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub use wasm::scan_wasm;
@@ -217,7 +229,13 @@ pub fn classify16(bytes: &[u8; 16]) -> Classified16 {
 
 /// Build the (low-table, high-table) pair for one rectangle of the
 /// high-nibble × low-nibble grid, from a bitmask of nibbles for each.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+#[cfg(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
+    test
+))]
 const fn rect(lo_set: u16, hi_set: u16) -> ([u8; 16], [u8; 16]) {
     let mut lo = [0u8; 16];
     let mut hi = [0u8; 16];
@@ -231,17 +249,41 @@ const fn rect(lo_set: u16, hi_set: u16) -> ([u8; 16], [u8; 16]) {
 }
 
 /// `0x20`, the space.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+#[cfg(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
+    test
+))]
 pub(crate) const RECT_SPACE: ([u8; 16], [u8; 16]) = rect(1 << 0x0, 1 << 0x2);
 /// `0x09 0x0A 0x0D` — tab, line feed, carriage return.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+#[cfg(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
+    test
+))]
 pub(crate) const RECT_CTRL_WS: ([u8; 16], [u8; 16]) =
     rect((1 << 0x9) | (1 << 0xA) | (1 << 0xD), 1 << 0x0);
 /// `0x2C`, the comma.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+#[cfg(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
+    test
+))]
 pub(crate) const RECT_COMMA: ([u8; 16], [u8; 16]) = rect(1 << 0xC, 1 << 0x2);
 /// `0x3A`, the colon.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+#[cfg(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
+    test
+))]
 pub(crate) const RECT_COLON: ([u8; 16], [u8; 16]) = rect(1 << 0xA, 1 << 0x3);
 /// `0x5B 0x5D 0x7B 0x7D` — `[ ] { }`.
 ///
@@ -249,11 +291,23 @@ pub(crate) const RECT_COLON: ([u8; 16], [u8; 16]) = rect(1 << 0xA, 1 << 0x3);
 /// *high* nibble, so one rectangle holding both spans two rows, and row 5 then
 /// admits `0x5C` (the backslash) unless row 5 is only lit on low nibbles `B`
 /// and `D`. The low-table half is what pins that down.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+#[cfg(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
+    test
+))]
 pub(crate) const RECT_BRACKET: ([u8; 16], [u8; 16]) =
     rect((1 << 0xB) | (1 << 0xD), (1 << 0x5) | (1 << 0x7));
 /// `0x22`, the quote.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86", test))]
+#[cfg(any(
+    all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ),
+    test
+))]
 pub(crate) const RECT_QUOTE: ([u8; 16], [u8; 16]) = rect(1 << 0x2, 1 << 0x2);
 
 /// Every rectangle with the byte values it is required to select.
@@ -677,14 +731,17 @@ pub fn has_sse42() -> bool {
 /// Prefers AVX-512 VBMI2, then AVX2+PCLMULQDQ, then SSE4.2, NEON, WASM `simd128`, or [`scan_scalar`].
 #[must_use]
 pub fn scan(bytes: &[u8]) -> StructuralIndex {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     {
         if has_avx512_json() {
             // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
             return unsafe { avx512::scan_avx512(bytes) };
         }
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     {
         if has_avx2_pclmulqdq() {
             // SAFETY: `has_avx2_pclmulqdq` just reported both features, which is
@@ -830,7 +887,7 @@ impl CompactIndex {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[cold]
     #[inline(never)]
     pub(crate) fn reserve_bs_positions(&mut self, extra: usize) {
@@ -1406,13 +1463,16 @@ const fn len_fits_u32(len: usize) -> bool {
 
 /// Scan `bytes` with AVX-512 / AVX2 / SSE4.2 / NEON / WASM `simd128` into [`CompactIndex`].
 pub fn scan_compact_into(bytes: &[u8], out: &mut CompactIndex) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if len_fits_u32(bytes.len()) && has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
         unsafe { avx512::scan_compact_avx512_into(bytes, out) };
         return;
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     if len_fits_u32(bytes.len()) {
         if has_avx2_pclmulqdq() {
             // SAFETY: `has_avx2_pclmulqdq` established AVX2 + PCLMULQDQ.
@@ -1446,13 +1506,16 @@ pub fn scan_compact_into(bytes: &[u8], out: &mut CompactIndex) {
 /// and [`Arena`](crate::Arena): omits `open_braces` and `close_braces` masks
 /// that full parsers never read.
 pub fn scan_compact_light_into(bytes: &[u8], out: &mut CompactIndex) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if len_fits_u32(bytes.len()) && has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
         unsafe { avx512::scan_compact_light_avx512_into(bytes, out) };
         return;
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     if len_fits_u32(bytes.len()) {
         if has_avx2_pclmulqdq() {
             // SAFETY: `has_avx2_pclmulqdq` established AVX2 + PCLMULQDQ.
@@ -1485,13 +1548,16 @@ pub fn scan_compact_light_into(bytes: &[u8], out: &mut CompactIndex) {
 /// Bitmask-only Stage-1 scan into [`CompactBitmasks`] with zero `u32` token
 /// index extraction.
 pub fn scan_bitmasks_into(bytes: &[u8], out: &mut CompactBitmasks) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
         unsafe { avx512::scan_bitmasks_avx512_into(bytes, out) };
         return;
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     {
         if has_avx2_pclmulqdq() {
             // SAFETY: `has_avx2_pclmulqdq` established AVX2 + PCLMULQDQ.
@@ -1523,13 +1589,16 @@ pub fn scan_bitmasks_into(bytes: &[u8], out: &mut CompactBitmasks) {
 /// Populates `out.tokens` (plus a `bytes.len() as u32` sentinel in spare capacity)
 /// along with `has_backslash`, `has_ctrl_error`, `end_in_string`, and `len`.
 pub fn scan_tokens_only_into(bytes: &[u8], out: &mut CompactIndex) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if len_fits_u32(bytes.len()) && has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
         unsafe { avx512::scan_tokens_only_avx512_into(bytes, out) };
         return;
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     if len_fits_u32(bytes.len()) {
         if has_avx2_pclmulqdq() {
             // SAFETY: `has_avx2_pclmulqdq` established AVX2 + PCLMULQDQ.
@@ -1561,13 +1630,16 @@ pub fn scan_tokens_only_into(bytes: &[u8], out: &mut CompactIndex) {
 
 /// Slim interleaved bitmask Stage-1 scan into [`SlimBitmasks`].
 pub fn scan_slim_bitmasks_into(bytes: &[u8], out: &mut SlimBitmasks) {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
         unsafe { avx512::scan_slim_bitmasks_avx512_into(bytes, out) };
         return;
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     {
         if has_avx2_pclmulqdq() {
             // SAFETY: `has_avx2_pclmulqdq` established AVX2 + PCLMULQDQ.
@@ -2042,7 +2114,10 @@ pub fn scan_swar(bytes: &[u8]) -> StructuralIndex {
 ///
 /// The vector counterpart of [`classify16`], present so the rectangle tables
 /// can be held against the 256-entry table on a real CPU.
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[must_use]
 pub fn classify16_avx2(bytes: &[u8; 16]) -> Classified16 {
     if has_avx2() {

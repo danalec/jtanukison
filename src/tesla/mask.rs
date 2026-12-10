@@ -17,7 +17,10 @@ use alloc::vec::Vec;
 
 use super::ngram::RANK;
 use super::prefilter::memchr_newline;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 use crate::detect;
 
 /// 256-bit byte membership class.
@@ -385,12 +388,15 @@ impl JsonMask {
         if hay.len() < self.min_width {
             return None;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if hay.len() >= 64 + self.max_shift && detect::avx512bw() && detect::bmi2_popcnt() {
             // SAFETY: `avx512bw` and `bmi2_popcnt` verified and `hay.len() >= 64 + max_shift`.
             return unsafe { self.find_first_avx512(hay) };
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
         {
             if hay.len() >= 64 + self.max_shift && detect::avx2() {
                 // SAFETY: `avx2` verified by runtime probe and `hay.len() >= 64 + max_shift`.
@@ -426,7 +432,7 @@ impl JsonMask {
     ///
     /// Caller must ensure `avx512f` + `avx512bw` are available and `ptr` is valid
     /// for reads across `[0, 64 + self.max_shift)`.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx512f,avx512bw")]
     pub unsafe fn eval_block64_avx512(&self, ptr: *const u8) -> u64 {
         use core::arch::x86_64::*;
@@ -485,7 +491,10 @@ impl JsonMask {
     ///
     /// Caller must ensure `avx2` is available and `ptr` is valid for reads
     /// across `[0, 64 + self.max_shift)`.
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "avx2")]
     pub unsafe fn eval_block64_avx2(&self, ptr: *const u8) -> u64 {
         #[cfg(target_arch = "x86")]
@@ -576,7 +585,10 @@ impl JsonMask {
     ///
     /// Caller must ensure `ssse3` + `sse4.1` are available and `ptr` is valid for reads
     /// across `[0, 64 + self.max_shift)`.
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "ssse3,sse4.1")]
     pub unsafe fn eval_block64_sse42(&self, ptr: *const u8) -> u64 {
         #[cfg(target_arch = "x86")]
@@ -870,7 +882,7 @@ impl JsonMask {
         out
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx512f,avx512bw,bmi1,popcnt")]
     #[inline]
     unsafe fn eval_branch_rest_avx512(
@@ -925,7 +937,7 @@ impl JsonMask {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx512f,avx512bw,bmi1,popcnt")]
     unsafe fn find_first_avx512(&self, hay: &[u8]) -> Option<usize> {
         use core::arch::x86_64::*;
@@ -1030,7 +1042,10 @@ impl JsonMask {
         (at..end).find(|&pos| self.eval_scalar_at(hay, pos))
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "avx2")]
     unsafe fn find_first_avx2(&self, hay: &[u8]) -> Option<usize> {
         let mut at = 0usize;
@@ -1047,7 +1062,10 @@ impl JsonMask {
         (at..end).find(|&pos| self.eval_scalar_at(hay, pos))
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "ssse3,sse4.1")]
     unsafe fn find_first_sse42(&self, hay: &[u8]) -> Option<usize> {
         let mut at = 0usize;
@@ -1145,13 +1163,16 @@ impl JsonMask {
         if buf.len() < self.min_width {
             return;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if buf.len() >= 64 + self.max_shift && detect::avx512bw() && detect::bmi2_popcnt() {
             // SAFETY: `avx512bw` and `bmi2_popcnt` verified and `buf.len() >= 64 + max_shift`.
             unsafe { self.visit_lines_avx512(buf, &mut on_hit) };
             return;
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
         {
             if buf.len() >= 64 + self.max_shift && detect::avx2() {
                 // SAFETY: `avx2` verified and `buf.len() >= 64 + max_shift`.
@@ -1204,7 +1225,7 @@ impl JsonMask {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx512f,avx512bw,bmi1,popcnt")]
     unsafe fn visit_lines_avx512<F>(&self, buf: &[u8], on_hit: &mut F)
     where
@@ -1332,7 +1353,10 @@ impl JsonMask {
         self.visit_lines_scalar(buf, at, next_min_pos, on_hit);
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "avx2")]
     unsafe fn visit_lines_avx2<F>(&self, buf: &[u8], on_hit: &mut F)
     where
@@ -1356,7 +1380,10 @@ impl JsonMask {
         self.visit_lines_scalar(buf, at, next_min_pos, on_hit);
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "ssse3,sse4.1")]
     unsafe fn visit_lines_sse42<F>(&self, buf: &[u8], on_hit: &mut F)
     where
@@ -1545,7 +1572,7 @@ mod tests {
             );
             assert_eq!(mask.matches(&buf), !expected.is_empty());
 
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
             {
                 if buf.len() >= 64 + mask.max_shift() && detect::avx512bw() {
                     let word = unsafe { mask.eval_block64_avx512(buf.as_ptr()) };

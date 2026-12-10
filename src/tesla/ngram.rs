@@ -12,7 +12,10 @@
 //! Isolating high-entropy numeric runs prevents them from saturating structural
 //! and key-value 4-grams on multi-kilobyte blocks while preserving zero false negatives.
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 use crate::detect;
 
 /// Byte background frequency rank (lower = rarer), from `rgx-core::frequency`.
@@ -101,12 +104,15 @@ impl JsonSig512 {
         if self.w == [0; 8] {
             return true;
         }
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if detect::avx512bw() {
             // SAFETY: `avx512bw` implies `avx512f`.
             return unsafe { contains_avx512(&self.w, &q.w) };
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
         {
             if detect::avx2() {
                 // SAFETY: `avx2` verified by runtime probe.
@@ -137,7 +143,7 @@ impl JsonSig512 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f")]
 #[inline]
 unsafe fn contains_avx512(doc: &[u64; 8], query: &[u64; 8]) -> bool {
@@ -151,7 +157,10 @@ unsafe fn contains_avx512(doc: &[u64; 8], query: &[u64; 8]) -> bool {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 #[inline]
 unsafe fn contains_avx2(doc: &[u64; 8], query: &[u64; 8]) -> bool {
@@ -170,7 +179,10 @@ unsafe fn contains_avx2(doc: &[u64; 8], query: &[u64; 8]) -> bool {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "sse4.1")]
 #[inline]
 unsafe fn contains_sse41(doc: &[u64; 8], query: &[u64; 8]) -> bool {
@@ -288,7 +300,10 @@ mod tests {
         assert!(sig.contains_query(&q_hit));
         assert!(!sig.contains_query(&q_miss));
 
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
         {
             if detect::avx2() {
                 assert!(unsafe { contains_avx2(&sig.w, &q_hit.w) });

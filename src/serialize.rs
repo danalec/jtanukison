@@ -6,7 +6,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 use crate::detect;
 use crate::dtoa::{F64_BUF_SLACK, to_bcd8, write_f64_raw};
 use crate::tape::{
@@ -68,7 +71,7 @@ fn find_next_escape_swar(bytes: &[u8]) -> Option<usize> {
     None
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn find_next_escape_avx512(bytes: &[u8]) -> Option<usize> {
     use core::arch::x86_64::*;
@@ -92,7 +95,10 @@ unsafe fn find_next_escape_avx512(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 unsafe fn find_next_escape_avx2(bytes: &[u8]) -> Option<usize> {
     #[cfg(target_arch = "x86")]
@@ -122,7 +128,10 @@ unsafe fn find_next_escape_avx2(bytes: &[u8]) -> Option<usize> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "sse2")]
 unsafe fn find_next_escape_sse2(bytes: &[u8]) -> Option<usize> {
     #[cfg(target_arch = "x86")]
@@ -200,18 +209,20 @@ fn find_next_escape_wasm(bytes: &[u8]) -> Option<usize> {
 #[inline]
 #[must_use]
 pub(crate) fn find_next_escape(bytes: &[u8]) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if bytes.len() >= 64 && detect::avx512bw() {
         // SAFETY: `avx512bw` verified by runtime probe.
         return unsafe { find_next_escape_avx512(bytes) };
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     {
         if bytes.len() >= 32 && detect::avx2() {
             // SAFETY: `avx2` verified by runtime probe.
             return unsafe { find_next_escape_avx2(bytes) };
         }
-        #[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
         if bytes.len() >= 16 {
             // SAFETY: SSE2 baseline on x86_64 and `target_feature = "sse2"` on x86.
             return unsafe { find_next_escape_sse2(bytes) };
@@ -571,7 +582,7 @@ fn write_quoted_escape_slow<const COLON: bool>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
 #[cold]
 #[inline(never)]
@@ -654,7 +665,7 @@ fn push_indent_raw(out: &mut RawBuf<'_>, indent: usize) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
 #[inline]
 unsafe fn write_quoted_avx512<const COLON: bool>(out: &mut RawBuf<'_>, s: &str) {
@@ -769,7 +780,7 @@ fn write_quoted_generic<const COLON: bool>(out: &mut RawBuf<'_>, s: &str) {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
 unsafe fn serialize_value_avx512<const PRETTY: bool>(
     out: &mut RawBuf<'_>,
@@ -1168,7 +1179,7 @@ pub(crate) fn serialize_arena_into<const PRETTY: bool>(v: Value, arena: &Arena, 
     let est = if PRETTY { hint.saturating_mul(2) } else { hint }.max(64);
     let strings = arena.strings();
     let mut raw = RawBuf::new(out, est);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if detect::avx512bw() && detect::bmi2_popcnt() {
         // SAFETY: `avx512bw` and `bmi2_popcnt` verified by runtime probe.
         unsafe { serialize_value_avx512::<PRETTY>(&mut raw, v, arena, strings, 0) };
@@ -1202,7 +1213,7 @@ unsafe fn write_tape_str_word<const COLON: bool, const AVX512: bool>(
                 let len = ((w >> 32) & LEN28_MASK) as usize;
                 let slice = core::str::from_utf8_unchecked(string_buf.get_unchecked(s..s + len));
                 if AVX512 {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                     write_quoted_avx512::<COLON>(out, slice);
                 } else {
                     write_quoted_generic::<COLON>(out, slice);
@@ -1222,7 +1233,7 @@ unsafe fn write_tape_str_word<const COLON: bool, const AVX512: bool>(
                 let len = (w2 >> 32) as usize;
                 let slice = core::str::from_utf8_unchecked(string_buf.get_unchecked(s..s + len));
                 if AVX512 {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                     write_quoted_avx512::<COLON>(out, slice);
                 } else {
                     write_quoted_generic::<COLON>(out, slice);
@@ -1284,7 +1295,7 @@ unsafe fn serialize_tape_node<const AVX512: bool>(
                 let len = ((w >> 32) & LEN28_MASK) as usize;
                 let slice = core::str::from_utf8_unchecked(string_buf.get_unchecked(s..s + len));
                 if AVX512 {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                     write_quoted_avx512::<false>(out, slice);
                 } else {
                     write_quoted_generic::<false>(out, slice);
@@ -1304,7 +1315,7 @@ unsafe fn serialize_tape_node<const AVX512: bool>(
                 let len = (w2 >> 32) as usize;
                 let slice = core::str::from_utf8_unchecked(string_buf.get_unchecked(s..s + len));
                 if AVX512 {
-                    #[cfg(target_arch = "x86_64")]
+                    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
                     write_quoted_avx512::<false>(out, slice);
                 } else {
                     write_quoted_generic::<false>(out, slice);
@@ -1515,7 +1526,7 @@ unsafe fn serialize_tape_node<const AVX512: bool>(
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
 unsafe fn serialize_tape_avx512(
     out: &mut RawBuf<'_>,
@@ -1562,7 +1573,7 @@ pub(crate) fn serialize_tape_into(tape: &Tape<'_>, start_idx: usize, out: &mut V
     let input_bytes = tape.input.as_bytes();
     let string_buf = &tape.string_buf;
     let mut raw = RawBuf::new(out, est);
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if detect::avx512bw() && detect::bmi2_popcnt() {
         // SAFETY: `avx512bw` and `bmi2_popcnt` verified by runtime probe.
         unsafe { serialize_tape_avx512(&mut raw, words, start_idx, input_bytes, string_buf) };
@@ -1623,17 +1634,17 @@ mod tests {
                 let pos = len - 1;
                 buf[pos] = 0x1F;
                 assert_eq!(find_next_escape(&buf), Some(pos));
-                #[cfg(any(
-                    target_arch = "x86_64",
-                    all(target_arch = "x86", target_feature = "sse2")
+                #[cfg(all(
+                    any(target_arch = "x86_64", target_arch = "x86"),
+                    target_feature = "sse2"
                 ))]
                 assert_eq!(unsafe { find_next_escape_sse2(&buf) }, Some(pos));
                 let mid = len / 2;
                 buf[mid] = b'"';
                 assert_eq!(find_next_escape(&buf), Some(mid));
-                #[cfg(any(
-                    target_arch = "x86_64",
-                    all(target_arch = "x86", target_feature = "sse2")
+                #[cfg(all(
+                    any(target_arch = "x86_64", target_arch = "x86"),
+                    target_feature = "sse2"
                 ))]
                 assert_eq!(unsafe { find_next_escape_sse2(&buf) }, Some(mid));
             }

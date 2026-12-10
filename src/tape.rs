@@ -1106,7 +1106,7 @@ unsafe fn parse_tape_core<const CLEAN: bool, const HAS_CTRL: bool, const SHORT_D
         Ok((bp, nb))
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
     #[inline(never)]
     unsafe fn unescape_with_bs_cursor_avx512(
@@ -1353,7 +1353,7 @@ unsafe fn parse_tape_core<const CLEAN: bool, const HAS_CTRL: bool, const SHORT_D
         }
         let buf_start = string_buf.len() as u32;
         // SAFETY: caller guarantees `bs_ptr` points inside `bs_positions` with sentinel and `*next_bs < close`.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if json_scan::has_avx512_json() {
             (*bs_ptr, *next_bs) = unsafe {
                 unescape_with_bs_cursor_avx512(
@@ -1370,7 +1370,7 @@ unsafe fn parse_tape_core<const CLEAN: bool, const HAS_CTRL: bool, const SHORT_D
                 unescape_with_bs_cursor(bytes, content_start, close, string_buf, *bs_ptr, *next_bs)?
             };
         }
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
         {
             (*bs_ptr, *next_bs) = unsafe {
                 unescape_with_bs_cursor(bytes, content_start, close, string_buf, *bs_ptr, *next_bs)?

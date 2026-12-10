@@ -8,25 +8,30 @@
 use alloc::vec::Vec;
 
 use super::ngram::RANK;
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 use crate::detect;
 
 /// Fast SIMD newline (`\n`) byte search.
 #[inline]
 #[must_use]
 pub fn memchr_newline(hay: &[u8]) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if hay.len() >= 64 && detect::avx512bw() && detect::bmi2_popcnt() {
         // SAFETY: `avx512bw` and `bmi2_popcnt` verified by runtime probe.
         return unsafe { memchr_nl_avx512(hay) };
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     {
         if hay.len() >= 32 && detect::avx2() {
             // SAFETY: `avx2` verified by runtime probe.
             return unsafe { memchr_nl_avx2(hay) };
         }
-        #[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
         if hay.len() >= 16 {
             // SAFETY: SSE2 baseline on x86_64 and `target_feature = "sse2"` on x86.
             return unsafe { memchr_nl_sse2(hay) };
@@ -43,7 +48,7 @@ pub fn memchr_newline(hay: &[u8]) -> Option<usize> {
     hay.iter().position(|&b| b == b'\n')
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw,bmi1,popcnt")]
 unsafe fn memchr_nl_avx512(hay: &[u8]) -> Option<usize> {
     use core::arch::x86_64::*;
@@ -83,7 +88,10 @@ unsafe fn memchr_nl_avx512(hay: &[u8]) -> Option<usize> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 unsafe fn memchr_nl_avx2(hay: &[u8]) -> Option<usize> {
     #[cfg(target_arch = "x86")]
@@ -131,7 +139,10 @@ unsafe fn memchr_nl_avx2(hay: &[u8]) -> Option<usize> {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "sse2")]
 unsafe fn memchr_nl_sse2(hay: &[u8]) -> Option<usize> {
     #[cfg(target_arch = "x86")]
@@ -274,18 +285,20 @@ impl NibblePrefilter {
             return None;
         }
         let max_off = self.idx0.max(self.idx1);
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if hay.len() >= 64 + max_off && detect::avx512bw() && detect::bmi2_popcnt() {
             // SAFETY: `avx512bw` and `bmi2_popcnt` verified and `hay.len() >= 64 + max_off`.
             return unsafe { self.find_avx512(hay) };
         }
-        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
         {
             if hay.len() >= 32 + max_off && detect::avx2() {
                 // SAFETY: `avx2` verified and `hay.len() >= 32 + max_off`.
                 return unsafe { self.find_avx2(hay) };
             }
-            #[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
             if hay.len() >= 16 + max_off {
                 // SAFETY: SSE2 enabled and `hay.len() >= 16 + max_off`.
                 return unsafe { self.find_sse2(hay) };
@@ -344,7 +357,7 @@ impl NibblePrefilter {
         None
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     #[target_feature(enable = "avx512f,avx512bw,bmi1,popcnt")]
     unsafe fn find_avx512(&self, hay: &[u8]) -> Option<usize> {
         use core::arch::x86_64::*;
@@ -413,7 +426,10 @@ impl NibblePrefilter {
         }
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "avx2")]
     unsafe fn find_avx2(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86")]
@@ -450,7 +466,10 @@ impl NibblePrefilter {
         }
     }
 
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     #[target_feature(enable = "sse2")]
     unsafe fn find_sse2(&self, hay: &[u8]) -> Option<usize> {
         #[cfg(target_arch = "x86")]
@@ -576,18 +595,20 @@ fn load_u64_prefix(b: &[u8]) -> u64 {
 #[inline]
 #[must_use]
 pub fn is_pure_ascii_simd(bytes: &[u8]) -> bool {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if bytes.len() >= 64 && detect::avx512bw() {
         // SAFETY: `avx512bw` verified by runtime probe.
         return unsafe { is_ascii_avx512(bytes) };
     }
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
     {
         if bytes.len() >= 32 && detect::avx2() {
             // SAFETY: `avx2` verified by runtime probe.
             return unsafe { is_ascii_avx2(bytes) };
         }
-        #[cfg(any(target_arch = "x86_64", target_feature = "sse2"))]
         if bytes.len() >= 16 {
             // SAFETY: SSE2 enabled.
             return unsafe { is_ascii_sse2(bytes) };
@@ -617,7 +638,7 @@ fn is_ascii_scalar(bytes: &[u8]) -> bool {
     rest.iter().all(|&b| b < 0x80)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn is_ascii_avx512(bytes: &[u8]) -> bool {
     use core::arch::x86_64::*;
@@ -637,7 +658,10 @@ unsafe fn is_ascii_avx512(bytes: &[u8]) -> bool {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "avx2")]
 unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "x86")]
@@ -660,7 +684,10 @@ unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
 #[target_feature(enable = "sse2")]
 unsafe fn is_ascii_sse2(bytes: &[u8]) -> bool {
     #[cfg(target_arch = "x86")]
