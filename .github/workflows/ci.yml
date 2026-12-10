@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run release tests & doc-tests (std)
+        run: cargo test --release
+      - name: Run release tests (no_std + alloc)
+        run: cargo test --release --no-default-features --lib
+      - name: Run doc-tests (no_std + alloc)
+        run: cargo test --release --no-default-features --doc
+      - name: Build examples
+        run: cargo build --release --examples
+
+  lint-and-docs:
+    name: Format, Clippy, Cross-Targets & Docs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+          targets: x86_64-unknown-none,aarch64-unknown-none,wasm32-unknown-unknown,i686-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Clippy (all targets)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (no_std)
+        run: cargo clippy --no-default-features --lib -- -D warnings
+      - name: Clippy (aarch64-unknown-none)
+        run: cargo clippy --no-default-features --lib --target aarch64-unknown-none -- -D warnings
+      - name: Clippy (wasm32-unknown-unknown)
+        run: cargo clippy --no-default-features --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Clippy (wasm32 +simd128)
+        env:
+          RUSTFLAGS: "-C target-feature=+simd128"
+        run: cargo clippy --no-default-features --lib --target wasm32-unknown-unknown -- -D warnings
+      - name: Clippy (i686-unknown-linux-gnu)
+        run: cargo clippy --no-default-features --lib --target i686-unknown-linux-gnu -- -D warnings
+      - name: Build bare-metal x86_64-unknown-none
+        run: cargo build --release --no-default-features --target x86_64-unknown-none
+      - name: Build docs (all features)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --all-features
+      - name: Build docs (no_std)
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: cargo doc --no-deps --no-default-features
+      - name: Dry-run crates.io package
+        run: cargo publish --dry-run --allow-dirty
+
+  spdx:
+    name: License & SPDX Headers
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify SPDX headers and required license files
+        run: |
+          python3 - <<'EOF'
+          import glob, os
+
+          for required in ["LICENSE", "LICENSE-APACHE", "COPYING", "NOTICE"]:
+              assert os.path.isfile(required), f"Missing license/notice file: {required}"
+
+          files = sorted(glob.glob("src/**/*.rs", recursive=True) + glob.glob("examples/**/*.rs", recursive=True))
+          assert files, "No Rust source files found"
+          for path in files:
+              with open(path, encoding="utf-8") as fh:
+                  lines = fh.read().splitlines()
+              assert lines and lines[0] == "// SPDX-License-Identifier: Apache-2.0", f"{path}: missing SPDX header"
+              assert not any("Copyright" in line for line in lines[:10]), f"{path}: unexpected Copyright header"
+          print(f"Verified {len(files)} Rust files and license files.")
+          EOF

@@ -1,0 +1,40 @@
+[package]
+name = "jtanukison"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+authors = ["Dan Alec <danalec@gmail.com>"]
+license = "Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/danalec/jtanukison"
+homepage = "https://github.com/danalec/jtanukison"
+documentation = "https://docs.rs/jtanukison"
+description = "High-performance no_std + alloc SIMD JSON engine: compact tape, arena DOM, on-demand reader, JSON Pointer/JSONPath, serializer, minifier, and Tesla Valve NDJSON/pack layer"
+keywords = ["json", "simd", "no-std", "parser", "ndjson"]
+categories = ["encoding", "parser-implementations", "no-std"]
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/LICENSE-APACHE",
+    "/COPYING",
+    "/NOTICE",
+    "/README.md",
+    "/assets/**",
+    "/src/**/*.rs",
+    "/examples/**/*.rs",
+]
+
+[features]
+default = ["std"]
+std = []
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
