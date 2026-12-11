@@ -203,15 +203,15 @@ unsafe fn filter_scalar_terms(b: &MaskBranch, ptr: *const u8, mut acc: u64) -> u
 }
 #[allow(unused_macros)]
 macro_rules! eval_branch_16x4 {
-    ($self:expr, $ptr:expr, $ones:expr, $eq:expr, $and:expr, $is_zero:expr, $chk_nib:expr, $movemask:expr) => {{
+    ($self:expr, $ptr:expr, $ones:expr, $load4:expr, $eq:expr, $and:expr, $is_zero:expr, $chk_nib:expr, $movemask:expr) => {{
         let mut out = 0u64;
         unsafe {
             'branch: for b in &$self.branches {
                 let mut a = [$ones; 4];
                 for (idx, &(shift, byte)) in b.singles.iter().enumerate() {
-                    let p = $ptr.add(shift as usize);
+                    let vs = $load4($ptr.add(shift as usize));
                     for c in 0..4 {
-                        a[c] = $and(a[c], $eq(p.add(c * 16), byte));
+                        a[c] = $and(a[c], $eq(vs[c], byte));
                     }
                     if idx >= 1 && $is_zero(&a) {
                         continue 'branch;
@@ -221,7 +221,7 @@ macro_rules! eval_branch_16x4 {
                     continue 'branch;
                 }
                 for &(shift, ref lo, ref hi) in &b.classes {
-                    $chk_nib($ptr.add(shift as usize), lo, hi, &mut a);
+                    $chk_nib($load4($ptr.add(shift as usize)), lo, hi, &mut a);
                     if $is_zero(&a) {
                         continue 'branch;
                     }
@@ -405,19 +405,24 @@ impl JsonMask {
             self,
             ptr,
             _mm_set1_epi8(-1),
-            |p, byte| _mm_cmpeq_epi8(_mm_loadu_si128(p as _), _mm_set1_epi8(byte as i8)),
+            |p: *const u8| [
+                _mm_loadu_si128(p as _),
+                _mm_loadu_si128(p.add(16) as _),
+                _mm_loadu_si128(p.add(32) as _),
+                _mm_loadu_si128(p.add(48) as _)
+            ],
+            |v, byte| _mm_cmpeq_epi8(v, _mm_set1_epi8(byte as i8)),
             |acc, m| _mm_and_si128(acc, m),
             |a: &[__m128i; 4]| _mm_testz_si128(
                 _mm_or_si128(_mm_or_si128(a[0], a[1]), _mm_or_si128(a[2], a[3])),
                 _mm_set1_epi8(-1)
             ) == 1,
-            |p: *const u8, lo: &[u8; 16], hi: &[u8; 16], a: &mut [__m128i; 4]| {
+            |vs: [__m128i; 4], lo: &[u8; 16], hi: &[u8; 16], a: &mut [__m128i; 4]| {
                 let (lt, ht) = (
                     _mm_loadu_si128(lo.as_ptr() as _),
                     _mm_loadu_si128(hi.as_ptr() as _),
                 );
-                for (c, ai) in a.iter_mut().enumerate() {
-                    let v = _mm_loadu_si128(p.add(c * 16) as _);
+                for (ai, &v) in a.iter_mut().zip(&vs) {
                     let m = _mm_and_si128(
                         _mm_shuffle_epi8(lt, _mm_and_si128(v, nib)),
                         _mm_shuffle_epi8(ht, _mm_and_si128(_mm_srli_epi16(v, 4), nib)),
@@ -445,14 +450,17 @@ impl JsonMask {
             self,
             ptr,
             vdupq_n_u8(0xFF),
-            |p, byte| vceqq_u8(vld1q_u8(p), vdupq_n_u8(byte)),
+            |p: *const u8| {
+                let x = vld4q_u8(p);
+                [x.0, x.1, x.2, x.3]
+            },
+            |v, byte| vceqq_u8(v, vdupq_n_u8(byte)),
             |acc, m| vandq_u8(acc, m),
             |a: &[uint8x16_t; 4]| vmaxvq_u8(vorrq_u8(vorrq_u8(a[0], a[1]), vorrq_u8(a[2], a[3])))
                 == 0,
-            |p: *const u8, lo: &[u8; 16], hi: &[u8; 16], a: &mut [uint8x16_t; 4]| {
+            |vs: [uint8x16_t; 4], lo: &[u8; 16], hi: &[u8; 16], a: &mut [uint8x16_t; 4]| {
                 let (lt, ht) = (vld1q_u8(lo.as_ptr()), vld1q_u8(hi.as_ptr()));
-                for (c, ai) in a.iter_mut().enumerate() {
-                    let v = vld1q_u8(p.add(c * 16));
+                for (ai, &v) in a.iter_mut().zip(&vs) {
                     *ai = vandq_u8(
                         *ai,
                         vtstq_u8(
@@ -475,13 +483,18 @@ impl JsonMask {
             self,
             ptr,
             u8x16_splat(0xFF),
-            |p, byte| u8x16_eq(v128_load(p as _), u8x16_splat(byte)),
+            |p: *const u8| [
+                v128_load(p as _),
+                v128_load(p.add(16) as _),
+                v128_load(p.add(32) as _),
+                v128_load(p.add(48) as _)
+            ],
+            |v, byte| u8x16_eq(v, u8x16_splat(byte)),
             |acc, m| v128_and(acc, m),
             |a: &[v128; 4]| !v128_any_true(v128_or(v128_or(a[0], a[1]), v128_or(a[2], a[3]))),
-            |p: *const u8, lo: &[u8; 16], hi: &[u8; 16], a: &mut [v128; 4]| {
+            |vs: [v128; 4], lo: &[u8; 16], hi: &[u8; 16], a: &mut [v128; 4]| {
                 let (lt, ht) = (v128_load(lo.as_ptr() as _), v128_load(hi.as_ptr() as _));
-                for (c, ai) in a.iter_mut().enumerate() {
-                    let v = v128_load(p.add(c * 16) as _);
+                for (ai, &v) in a.iter_mut().zip(&vs) {
                     let m = v128_and(
                         u8x16_swizzle(lt, v128_and(v, nib)),
                         u8x16_swizzle(ht, u8x16_shr(v, 4)),
