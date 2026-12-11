@@ -12,6 +12,8 @@
 //! Isolating high-entropy numeric runs prevents them from saturating structural
 //! and key-value 4-grams on multi-kilobyte blocks while preserving zero false negatives.
 
+use alloc::vec::Vec;
+
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
     target_feature = "sse2"
@@ -141,6 +143,17 @@ impl JsonSig512 {
             true
         }
     }
+
+    /// True when `self` is all-zero (stand down), `queries` is empty (no pruning),
+    /// or at least one branch in `queries` matches `self` (zero false negatives).
+    #[inline]
+    #[must_use]
+    pub fn contains_any_query(&self, queries: &[JsonSig512]) -> bool {
+        if queries.is_empty() || self.is_zero() {
+            return true;
+        }
+        queries.iter().any(|q| self.contains_query(q))
+    }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -259,6 +272,10 @@ fn hash_ngram_reverse(gram: &[u8]) -> u64 {
 }
 
 /// Build a 512-bit signature over raw JSON document bytes.
+///
+/// Signatures hash raw UTF-8 4-byte windows without whitespace normalization or
+/// JSON escape decoding; pair with canonical compact JSON (or `NibblePrefilter`
+/// / `Ondemand` / `Tape` verification) when matching structured payloads.
 #[must_use]
 pub fn build_sig512(bytes: &[u8]) -> JsonSig512 {
     let mut sig = JsonSig512::default();
@@ -273,6 +290,9 @@ pub fn build_sig512(bytes: &[u8]) -> JsonSig512 {
 
 /// Build a 512-bit query signature for a literal substring, or `None` if `< 4`
 /// bytes or all 4-grams are filtered as noise.
+///
+/// Matches raw UTF-8 bytes as written; whitespace variations (e.g. `"k" : "v"`)
+/// or `\uXXXX` escapes in input documents are not matched by a compact literal.
 #[must_use]
 pub fn build_query512(needle: &str) -> Option<JsonSig512> {
     let bytes = needle.as_bytes();
@@ -284,6 +304,24 @@ pub fn build_query512(needle: &str) -> Option<JsonSig512> {
         sig.insert_ngram(w);
     }
     if sig.is_zero() { None } else { Some(sig) }
+}
+
+/// Build one 512-bit query signature per branch in `needles` for disjunction
+/// (`OR`) pruning.
+///
+/// Returns `None` if `needles` is empty or **any** branch yields `None` from
+/// [`build_query512`] (`< 4` bytes or pure-noise 4-grams), preserving zero false
+/// negatives across the union.
+#[must_use]
+pub fn build_query512_any(needles: &[&str]) -> Option<Vec<JsonSig512>> {
+    if needles.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(needles.len());
+    for needle in needles {
+        out.push(build_query512(needle)?);
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -314,5 +352,25 @@ mod tests {
                 assert!(!unsafe { contains_sse41(&sig.w, &q_miss.w) });
             }
         }
+    }
+
+    #[test]
+    fn build_query512_any_and_contains_any_preserve_zero_false_negatives() {
+        assert!(build_query512_any(&[]).is_none());
+        assert!(build_query512_any(&[r#""status":"error""#, "err"]).is_none());
+
+        let sigs = build_query512_any(&[r#""status":"error""#, r#""incident":"sev1""#]).unwrap();
+        assert_eq!(sigs.len(), 2);
+
+        let d0 = build_sig512(br#"{"id":1,"status":"error"}"#);
+        let d1 = build_sig512(br#"{"id":2,"incident":"sev1"}"#);
+        let d_miss = build_sig512(br#"{"id":3,"status":"ok","incident":"none"}"#);
+
+        assert!(d0.contains_any_query(&sigs));
+        assert!(d1.contains_any_query(&sigs));
+        assert!(!d_miss.contains_any_query(&sigs));
+
+        assert!(d_miss.contains_any_query(&[]));
+        assert!(JsonSig512::default().contains_any_query(&sigs));
     }
 }

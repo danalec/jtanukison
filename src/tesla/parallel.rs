@@ -20,7 +20,7 @@ use super::mask::JsonMask;
 use super::ngram::{JsonSig512, build_sig512};
 use super::pack::{
     DEFAULT_PACK_SIZE, DocLoc, MAX_EXTENT_GAP, Manifest, PackHeader, PackPlan, PackRecord,
-    UNIT_BYTES, crc32_ieee, merge_buckets, prune_by_ngram,
+    UNIT_BYTES, crc32_ieee, merge_buckets, prune_by_ngram_any,
 };
 use super::prefilter::{NibblePrefilter, is_pure_ascii_simd, memchr_newline};
 use crate::index_parser::ParserScratch;
@@ -288,10 +288,90 @@ where
 
 // --- Tesla Pack Builder & ParallelBuffered Pack Query -----------------------
 
+const BUILD_BATCH_BLOCKS: usize = 64;
+const BUILD_BATCH_DOCS: usize = 4096;
+const BUILD_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+#[inline]
+fn prepare_doc_meta(bytes: &[u8], base_flags: u8, is_single_doc: bool) -> (u8, [u64; 8]) {
+    let mut flags = base_flags;
+    if is_single_doc && bytes.is_empty() {
+        flags |= DocLoc::FLAG_EMPTY;
+    }
+    if is_pure_ascii_simd(bytes) {
+        flags |= DocLoc::FLAG_PURE_ASCII;
+    }
+    if !bytes.contains(&b'\\') {
+        flags |= DocLoc::FLAG_NO_ESCAPES;
+    }
+    if is_single_doc
+        && bytes
+            .iter()
+            .find(|&&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+            == Some(&b'{')
+    {
+        flags |= DocLoc::FLAG_IS_OBJECT;
+    }
+    let sig = build_sig512(bytes);
+    (flags, sig.into_words())
+}
+
+fn sign_batch_parallel(
+    slices: &[&[u8]],
+    threads: usize,
+    base_flags: u8,
+    is_single_doc: bool,
+) -> Vec<(u8, [u64; 8])> {
+    if threads <= 1 || slices.len() <= 1 {
+        return slices
+            .iter()
+            .map(|&s| prepare_doc_meta(s, base_flags, is_single_doc))
+            .collect();
+    }
+
+    type SignedBatchEntry = (usize, (u8, [u64; 8]));
+    let n_workers = threads.min(slices.len());
+    let next = AtomicUsize::new(0);
+    let gathered: Mutex<Vec<SignedBatchEntry>> = Mutex::new(Vec::with_capacity(slices.len()));
+
+    std::thread::scope(|s| {
+        for _ in 0..n_workers {
+            s.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= slices.len() {
+                        break;
+                    }
+                    local.push((
+                        idx,
+                        prepare_doc_meta(slices[idx], base_flags, is_single_doc),
+                    ));
+                }
+                if !local.is_empty() {
+                    let mut guard = gathered.lock().expect("sign batch lock");
+                    guard.extend(local);
+                }
+            });
+        }
+    });
+
+    let mut out = alloc::vec![(0u8, [0u64; 8]); slices.len()];
+    for (idx, meta) in gathered.into_inner().expect("sign batch lock") {
+        out[idx] = meta;
+    }
+    out
+}
+
 /// Writes 16 MiB `.tvj` packs and `manifest.tvm` from JSON documents.
+///
+/// Defaults to sequential ingestion (`threads = 1`). Call [`PackBuilder::set_threads`]
+/// to enable bounded multi-threaded batch signing (`build_sig512` + ASCII/escape
+/// flags) while producing byte-for-byte identical `.tvj` and `manifest.tvm` output.
 pub struct PackBuilder {
     dir: std::path::PathBuf,
     target_pack_size: u64,
+    threads: usize,
     pack_id: u32,
     next_doc_id: u64,
     payload: Vec<u8>,
@@ -306,6 +386,7 @@ impl PackBuilder {
         Ok(Self {
             dir: dir.to_path_buf(),
             target_pack_size: DEFAULT_PACK_SIZE,
+            threads: 1,
             pack_id: 0,
             next_doc_id: 0,
             payload: Vec::with_capacity(DEFAULT_PACK_SIZE as usize),
@@ -319,87 +400,54 @@ impl PackBuilder {
         self.target_pack_size = bytes.max(4096);
     }
 
-    /// Add one JSON document (need not have trailing newline) to the store.
-    pub fn add_document(&mut self, doc: &[u8]) -> io::Result<()> {
-        if !self.payload.is_empty()
-            && (self.payload.len() as u64).saturating_add(doc.len() as u64) > self.target_pack_size
-        {
-            self.flush_pack()?;
-        }
-        let offset = self.payload.len() as u64;
-        let length = doc.len() as u64;
-        self.payload.extend_from_slice(doc);
-
-        let mut flags = 0u8;
-        if doc.is_empty() {
-            flags |= DocLoc::FLAG_EMPTY;
-        }
-        if is_pure_ascii_simd(doc) {
-            flags |= DocLoc::FLAG_PURE_ASCII;
-        }
-        if !doc.contains(&b'\\') {
-            flags |= DocLoc::FLAG_NO_ESCAPES;
-        }
-        if doc
-            .iter()
-            .find(|&&b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
-            == Some(&b'{')
-        {
-            flags |= DocLoc::FLAG_IS_OBJECT;
-        }
-        let sig = build_sig512(doc);
-
-        self.manifest.docs.push(DocLoc {
-            doc_id: self.next_doc_id,
-            pack_id: self.pack_id,
-            offset,
-            length,
-            flags,
-            ngram: sig.into_words(),
-        });
-        self.next_doc_id += 1;
-        self.pack_docs += 1;
-        Ok(())
+    /// Set the worker thread count for parallel signing/flagging (`1` = sequential, default).
+    ///
+    /// Parallel batches are bounded to 32 MiB and committed in input order, so
+    /// output is byte-for-byte identical across any thread count.
+    pub fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.max(1);
     }
 
-    fn append_ndjson_block(&mut self, block: &[u8]) -> io::Result<()> {
-        if block.is_empty() {
-            return Ok(());
-        }
+    fn commit_prepared(&mut self, bytes: &[u8], flags: u8, ngram: [u64; 8]) -> io::Result<()> {
         if !self.payload.is_empty()
-            && (self.payload.len() as u64).saturating_add(block.len() as u64)
+            && (self.payload.len() as u64).saturating_add(bytes.len() as u64)
                 > self.target_pack_size
         {
             self.flush_pack()?;
         }
         let offset = self.payload.len() as u64;
-        let length = block.len() as u64;
-        self.payload.extend_from_slice(block);
+        let length = bytes.len() as u64;
+        self.payload.extend_from_slice(bytes);
 
-        let mut flags = DocLoc::FLAG_NDJSON_BLOCK;
-        if is_pure_ascii_simd(block) {
-            flags |= DocLoc::FLAG_PURE_ASCII;
-        }
-        if !block.contains(&b'\\') {
-            flags |= DocLoc::FLAG_NO_ESCAPES;
-        }
-        let sig = build_sig512(block);
         self.manifest.docs.push(DocLoc {
             doc_id: self.next_doc_id,
             pack_id: self.pack_id,
             offset,
             length,
             flags,
-            ngram: sig.into_words(),
+            ngram,
         });
         self.next_doc_id += 1;
         self.pack_docs += 1;
         Ok(())
     }
 
+    /// Add one JSON document (need not have trailing newline) to the store.
+    ///
+    /// Intended for medium/large documents (`>= 16 KiB`); each call emits one
+    /// 93-byte [`DocLoc`] in `manifest.tvm`.
+    pub fn add_document(&mut self, doc: &[u8]) -> io::Result<()> {
+        let (flags, ngram) = prepare_doc_meta(doc, 0, true);
+        self.commit_prepared(doc, flags, ngram)
+    }
+
     /// Add an NDJSON corpus partitioned into line-aligned page blocks (~64 KiB
     /// by default via `DEFAULT_BLOCK_BYTES`), shrinking `manifest.tvm` by ~500x
     /// vs per-line indexing.
+    ///
+    /// Note: if hits are uniformly scattered (< 64 KiB apart), unclustered
+    /// blocks retain high signatures; prefer [`PackBuilder::add_ndjson_clustered`]
+    /// when a low-cardinality routing key exists.
     pub fn add_ndjson_blocks(
         &mut self,
         ndjson: &[u8],
@@ -407,6 +455,9 @@ impl PackBuilder {
     ) -> io::Result<()> {
         let target = target_block_bytes.max(4096);
         let mut pos = 0usize;
+        let mut batch: Vec<&[u8]> = Vec::with_capacity(BUILD_BATCH_BLOCKS);
+        let mut batch_bytes = 0usize;
+
         while pos < ndjson.len() {
             let mut end = (pos + target).min(ndjson.len());
             if end < ndjson.len() {
@@ -416,16 +467,48 @@ impl PackBuilder {
                     end = ndjson.len();
                 }
             }
-            self.append_ndjson_block(&ndjson[pos..end])?;
+            let block = &ndjson[pos..end];
             pos = end;
+            if block.is_empty() {
+                continue;
+            }
+            batch_bytes += block.len();
+            batch.push(block);
+
+            if batch.len() >= BUILD_BATCH_BLOCKS || batch_bytes >= BUILD_BATCH_BYTES {
+                self.flush_signed_batch(&batch, DocLoc::FLAG_NDJSON_BLOCK, false)?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+        }
+        if !batch.is_empty() {
+            self.flush_signed_batch(&batch, DocLoc::FLAG_NDJSON_BLOCK, false)?;
         }
         Ok(())
+    }
+
+    fn flush_signed_batch(
+        &mut self,
+        slices: &[&[u8]],
+        base_flags: u8,
+        is_single_doc: bool,
+    ) -> io::Result<()> {
+        let metas = sign_batch_parallel(slices, self.threads, base_flags, is_single_doc);
+        for (&slice, (flags, ngram)) in slices.iter().zip(metas) {
+            self.commit_prepared(slice, flags, ngram)?;
+        }
+        Ok(())
+    }
+
+    fn flush_clustered_owned_batch(&mut self, owned_blocks: &[Vec<u8>]) -> io::Result<()> {
+        let refs: Vec<&[u8]> = owned_blocks.iter().map(Vec::as_slice).collect();
+        self.flush_signed_batch(&refs, DocLoc::FLAG_NDJSON_BLOCK, false)
     }
 
     /// Add an NDJSON corpus **clustered by routing key** into line-aligned page
     /// blocks (`DEFAULT_BLOCK_BYTES`). Co-locating records with matching low-
     /// cardinality values turns uniform scattered matches into contiguous runs so
-    /// [`prune_by_ngram`] + [`super::pack::cut_units`] skips `>= 98%` of pack I/O.
+    /// [`prune_by_ngram_any`] + [`super::pack::cut_units`] skips `>= 98%` of pack I/O.
     pub fn add_ndjson_clustered<K, F>(
         &mut self,
         ndjson: &[u8],
@@ -453,27 +536,57 @@ impl PackBuilder {
             groups.entry(key).or_default().push(line);
         }
 
+        let mut owned_batch: Vec<Vec<u8>> = Vec::with_capacity(BUILD_BATCH_BLOCKS);
+        let mut batch_bytes = 0usize;
         let mut block = Vec::with_capacity(target + 4096);
+
         for (_, lines) in groups {
             block.clear();
             for line in lines {
                 if !block.is_empty() && block.len() + line.len() + 1 > target {
-                    self.append_ndjson_block(&block)?;
-                    block.clear();
+                    batch_bytes += block.len();
+                    owned_batch.push(core::mem::replace(
+                        &mut block,
+                        Vec::with_capacity(target + 4096),
+                    ));
+                    if owned_batch.len() >= BUILD_BATCH_BLOCKS || batch_bytes >= BUILD_BATCH_BYTES {
+                        self.flush_clustered_owned_batch(&owned_batch)?;
+                        owned_batch.clear();
+                        batch_bytes = 0;
+                    }
                 }
                 block.extend_from_slice(line);
                 block.push(b'\n');
             }
             if !block.is_empty() {
-                self.append_ndjson_block(&block)?;
+                batch_bytes += block.len();
+                owned_batch.push(core::mem::replace(
+                    &mut block,
+                    Vec::with_capacity(target + 4096),
+                ));
+                if owned_batch.len() >= BUILD_BATCH_BLOCKS || batch_bytes >= BUILD_BATCH_BYTES {
+                    self.flush_clustered_owned_batch(&owned_batch)?;
+                    owned_batch.clear();
+                    batch_bytes = 0;
+                }
             }
+        }
+        if !owned_batch.is_empty() {
+            self.flush_clustered_owned_batch(&owned_batch)?;
         }
         Ok(())
     }
 
-    /// Add every non-empty line from an NDJSON slice.
+    /// Add every non-empty line from an NDJSON slice as an individual [`DocLoc`].
+    ///
+    /// Prefer [`PackBuilder::add_ndjson_blocks`] or [`PackBuilder::add_ndjson_clustered`]
+    /// for short NDJSON lines (`< 1 KiB`), where per-line 93-byte [`DocLoc`]
+    /// records bloat `manifest.tvm`.
     pub fn add_ndjson(&mut self, ndjson: &[u8]) -> io::Result<()> {
         let mut pos = 0usize;
+        let mut batch: Vec<&[u8]> = Vec::with_capacity(BUILD_BATCH_DOCS);
+        let mut batch_bytes = 0usize;
+
         while pos < ndjson.len() {
             let line_len = memchr_newline(&ndjson[pos..]).unwrap_or(ndjson.len() - pos);
             let mut line = &ndjson[pos..pos + line_len];
@@ -481,9 +594,19 @@ impl PackBuilder {
             if line.last() == Some(&b'\r') {
                 line = &line[..line.len() - 1];
             }
-            if !line.is_empty() {
-                self.add_document(line)?;
+            if line.is_empty() {
+                continue;
             }
+            batch_bytes += line.len();
+            batch.push(line);
+            if batch.len() >= BUILD_BATCH_DOCS || batch_bytes >= BUILD_BATCH_BYTES {
+                self.flush_signed_batch(&batch, 0, true)?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+        }
+        if !batch.is_empty() {
+            self.flush_signed_batch(&batch, 0, true)?;
         }
         Ok(())
     }
@@ -548,7 +671,7 @@ pub struct PackQueryStats {
 
 /// Query a `.tvj` pack store using `ParallelBuffered` extent I/O:
 /// 1. Loads `manifest.tvm` once.
-/// 2. Delegates to [`parallel_pack_query_manifest`].
+/// 2. Delegates to [`parallel_pack_query_manifest_any`].
 pub fn parallel_pack_query<T, F>(
     store_dir: &Path,
     threads: usize,
@@ -560,10 +683,29 @@ where
     T: Send,
     F: Fn(&str, &DocLoc, &mut ParserScratch) -> Option<T> + Sync,
 {
+    let sigs = query_sig.map_or(&[][..], core::slice::from_ref);
+    parallel_pack_query_any(store_dir, threads, sigs, prefilter, per_doc)
+}
+
+/// Disjunction (`OR`) variant of [`parallel_pack_query`]: loads `manifest.tvm`
+/// once and prunes packs against any branch in `query_sigs` (empty = no pruning).
+pub fn parallel_pack_query_any<T, F>(
+    store_dir: &Path,
+    threads: usize,
+    query_sigs: &[JsonSig512],
+    prefilter: Option<&NibblePrefilter>,
+    per_doc: F,
+) -> io::Result<(Vec<T>, PackQueryStats)>
+where
+    T: Send,
+    F: Fn(&str, &DocLoc, &mut ParserScratch) -> Option<T> + Sync,
+{
     let manifest_bytes = fs::read(store_dir.join("manifest.tvm"))?;
     let manifest = Manifest::decode(&manifest_bytes)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    parallel_pack_query_manifest(store_dir, &manifest, threads, query_sig, prefilter, per_doc)
+    parallel_pack_query_manifest_any(
+        store_dir, &manifest, threads, query_sigs, prefilter, per_doc,
+    )
 }
 
 /// Decode slice bytes as `&str`, bypassing UTF-8 validation when `loc` carries
@@ -584,7 +726,7 @@ fn execute_pack_plan<T, F>(
     store_dir: &Path,
     manifest: &Manifest,
     threads: usize,
-    query_sig: Option<&JsonSig512>,
+    query_sigs: &[JsonSig512],
     process_doc: F,
 ) -> io::Result<(Vec<T>, PackQueryStats)>
 where
@@ -602,7 +744,7 @@ where
         .map(|(i, _)| i as u32)
         .collect();
 
-    let (kept, pruned_docs) = prune_by_ngram(active, &manifest.docs, query_sig);
+    let (kept, pruned_docs) = prune_by_ngram_any(active, &manifest.docs, query_sigs);
     let surviving_docs = kept.len();
     if kept.is_empty() {
         return Ok((
@@ -701,7 +843,7 @@ where
 }
 
 /// Query a `.tvj` pack store against an already-decoded [`Manifest`]:
-/// 1. Prunes non-matching documents via [`prune_by_ngram`] (0 bytes read!).
+/// 1. Prunes non-matching documents via [`prune_by_ngram_any`] (0 bytes read!).
 /// 2. Cuts surviving extents via [`super::pack::cut_units`] (skipping holes `>= MAX_EXTENT_GAP`).
 /// 3. Workers steal units atomically, read only surviving extents into a reusable
 ///    thread-local buffer, optionally run `prefilter`, bypass `from_utf8` under
@@ -719,11 +861,30 @@ where
     T: Send,
     F: Fn(&str, &DocLoc, &mut ParserScratch) -> Option<T> + Sync,
 {
+    let sigs = query_sig.map_or(&[][..], core::slice::from_ref);
+    parallel_pack_query_manifest_any(store_dir, manifest, threads, sigs, prefilter, per_doc)
+}
+
+/// Disjunction (`OR`) variant of [`parallel_pack_query_manifest`].
+///
+/// Prunes documents that fail every signature in `query_sigs` (empty = no pruning).
+pub fn parallel_pack_query_manifest_any<T, F>(
+    store_dir: &Path,
+    manifest: &Manifest,
+    threads: usize,
+    query_sigs: &[JsonSig512],
+    prefilter: Option<&NibblePrefilter>,
+    per_doc: F,
+) -> io::Result<(Vec<T>, PackQueryStats)>
+where
+    T: Send,
+    F: Fn(&str, &DocLoc, &mut ParserScratch) -> Option<T> + Sync,
+{
     execute_pack_plan(
         store_dir,
         manifest,
         threads,
-        query_sig,
+        query_sigs,
         |slice, loc, scratch, unit_out| {
             if let Some(pf) = prefilter
                 && !pf.matches(slice)
@@ -755,11 +916,30 @@ where
     T: Send,
     F: Fn(&str, usize, &DocLoc, &mut ParserScratch) -> Option<T> + Sync,
 {
+    let sigs = query_sig.map_or(&[][..], core::slice::from_ref);
+    parallel_pack_block_query_any(store_dir, manifest, threads, sigs, mask, per_line)
+}
+
+/// Disjunction (`OR`) variant of [`parallel_pack_block_query`]: prunes 64 KiB
+/// page blocks against any signature in `query_sigs` (such as
+/// [`JsonMask::to_query_sigs512`]) before running `mask`.
+pub fn parallel_pack_block_query_any<T, F>(
+    store_dir: &Path,
+    manifest: &Manifest,
+    threads: usize,
+    query_sigs: &[JsonSig512],
+    mask: Option<&JsonMask>,
+    per_line: F,
+) -> io::Result<(Vec<T>, PackQueryStats)>
+where
+    T: Send,
+    F: Fn(&str, usize, &DocLoc, &mut ParserScratch) -> Option<T> + Sync,
+{
     execute_pack_plan(
         store_dir,
         manifest,
         threads,
-        query_sig,
+        query_sigs,
         |slice, loc, scratch, unit_out| {
             let Some(block_str) = decode_doc_str(slice, loc) else {
                 return;

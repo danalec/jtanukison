@@ -204,6 +204,10 @@ fn memchr_nl_wasm(hay: &[u8]) -> Option<usize> {
 }
 
 /// Diodic SIMD rare-pair literal prefilter with register-width `u64` confirmation.
+///
+/// Matches raw UTF-8 bytes without whitespace normalization or JSON escape
+/// decoding; pair with canonical compact JSON or follow-up `Ondemand` / `Tape`
+/// validation when inputs may contain arbitrary formatting or escapes.
 #[derive(Clone, Debug)]
 pub struct NibblePrefilter {
     needle: Vec<u8>,

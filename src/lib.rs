@@ -101,7 +101,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! jtanukison = { version = "0.1", default-features = false }
+//! jtanukison = { version = "0.2", default-features = false }
 //! ```
 //!
 //! The default `std` feature adds:

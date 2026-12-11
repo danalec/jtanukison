@@ -29,6 +29,19 @@
 //!   planner ([`cut_units`], [`MAX_EXTENT_GAP`]).
 //! - `parallel` (`std` only): multi-threaded NDJSON and pack query engine.
 //!
+//! ## Choosing the Right Layer
+//!
+//! | Workload | Recommended API | Why |
+//! |---|---|---|
+//! | Selective NDJSON (`< 10%` hits), 1-shot or streaming | [`JsonMask`] / [`NibblePrefilter`] (`parallel_ndjson_mask_*`) | Zero build time, zero manifest, raw SIMD line filtering (`46–59 GB/s`). |
+//! | Repeated selective queries on cold NDJSON, low-cardinality routing key | `PackBuilder::add_ndjson_clustered` + `parallel_pack_block_query_any` | ~73 KB manifests, `> 98%` block pruning, `~200x` I/O reduction. |
+//! | Large JSON docs (`>= 16 KiB` each), repeated sparse queries | `PackBuilder::add_document` + `parallel_pack_query_any` | 93-byte `DocLoc` overhead is `< 0.6%`; `MAX_EXTENT_GAP` skips cold runs. |
+//! | Single JSON doc, dense hits (`> 15–25%`), pretty-printed/escaped JSON | `LazyOndemand`, `parse_tape_into`, `parse` | Avoids prefilter overhead and raw-byte formatting false negatives. |
+//!
+//! Note: `JsonMask`, `NibblePrefilter`, and `JsonSig512` match raw UTF-8 bytes
+//! without normalizing whitespace or `\uXXXX` escapes; verify candidates with
+//! `Ondemand` or `Tape` when inputs are not canonical compact JSON.
+//!
 //! ```rust
 //! use jtanukison::tesla::{build_query512, build_sig512, JsonMask, NibblePrefilter};
 //!
@@ -54,17 +67,18 @@ pub mod parallel;
 pub mod prefilter;
 
 pub use mask::{ByteClass, JsonMask, MaskBranch, compile_nibble_cover, extract_u64_after_key};
-pub use ngram::{JsonSig512, build_query512, build_sig512};
+pub use ngram::{JsonSig512, build_query512, build_query512_any, build_sig512};
 pub use pack::{
     DEFAULT_BLOCK_BYTES, DEFAULT_PACK_SIZE, DocLoc, MAX_EXTENT_GAP, Manifest, PackHeader, PackPlan,
-    PackRecord, UNIT_BYTES, Unit, cut_units, merge_buckets, prune_by_ngram,
+    PackRecord, UNIT_BYTES, Unit, cut_units, merge_buckets, prune_by_ngram, prune_by_ngram_any,
 };
 #[cfg(feature = "std")]
 #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
 pub use parallel::{
     NdjsonUnit, PackBuilder, PackQueryStats, cut_ndjson_units, parallel_ndjson_file,
     parallel_ndjson_mask_count, parallel_ndjson_mask_slice, parallel_ndjson_slice,
-    parallel_pack_block_query, parallel_pack_query, parallel_pack_query_manifest,
+    parallel_pack_block_query, parallel_pack_block_query_any, parallel_pack_query,
+    parallel_pack_query_any, parallel_pack_query_manifest, parallel_pack_query_manifest_any,
 };
 pub use prefilter::{NibblePrefilter, is_pure_ascii_simd, memchr_newline};
 
@@ -293,5 +307,143 @@ mod tests {
         } else {
             0
         }
+    }
+
+    #[cfg(feature = "std")]
+    fn dir_bytes(dir: &std::path::Path) -> Vec<(String, Vec<u8>)> {
+        let mut entries: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        entries.sort();
+        entries
+            .into_iter()
+            .map(|name| {
+                let bytes = std::fs::read(dir.join(&name)).unwrap();
+                (name, bytes)
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn pack_builder_parallel_is_byte_for_byte_deterministic() {
+        use std::fmt::Write as _;
+
+        let mut ndjson = String::new();
+        for i in 0..3_000u64 {
+            let status = if i % 40 == 3 { "error" } else { "ok" };
+            let _ = writeln!(
+                ndjson,
+                "{{\"id\":{i},\"status\":\"{status}\",\"service\":\"edge-{}\",\"latency\":{}}}",
+                i % 8,
+                (i * 19) % 1000
+            );
+        }
+
+        let base = std::env::temp_dir().join(format!("jtanukison_det_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        for mode in ["perdoc", "blocks", "clustered"] {
+            let d1 = base.join(format!("{mode}_1t"));
+            let d4 = base.join(format!("{mode}_4t"));
+            for (threads, dir) in [(1usize, &d1), (4usize, &d4)] {
+                let mut pb = PackBuilder::create(dir).unwrap();
+                pb.set_target_pack_size(64 * 1024);
+                pb.set_threads(threads);
+                match mode {
+                    "perdoc" => pb.add_ndjson(ndjson.as_bytes()).unwrap(),
+                    "blocks" => pb.add_ndjson_blocks(ndjson.as_bytes(), 8 * 1024).unwrap(),
+                    _ => pb
+                        .add_ndjson_clustered(ndjson.as_bytes(), 8 * 1024, |line| {
+                            memchr_find_status(line)
+                        })
+                        .unwrap(),
+                }
+                pb.finish().unwrap();
+            }
+            assert_eq!(
+                dir_bytes(&d1),
+                dir_bytes(&d4),
+                "parallel PackBuilder diverged in mode {mode}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn parallel_pack_block_query_any_matches_unpruned_and_prunes_blocks() {
+        use std::fmt::Write as _;
+
+        let mut ndjson = String::new();
+        let mut expected = Vec::new();
+        for i in 0..4_000u64 {
+            let status = if i % 250 == 11 { "error" } else { "ok" };
+            let incident = if (1200..1240).contains(&i) {
+                "sev1-nvme"
+            } else {
+                "none"
+            };
+            let is_eu = i % 333 == 5;
+            let region = if is_eu { "eu-west-1" } else { "us-east-1" };
+            if status == "error" || incident == "sev1-nvme" || is_eu {
+                expected.push(i);
+            }
+            let _ = writeln!(
+                ndjson,
+                "{{\"id\":{i},\"status\":\"{status}\",\"incident\":\"{incident}\",\"region\":\"{region}\"}}"
+            );
+        }
+
+        let b_err = MaskBranch::literal(br#""status":"error""#).unwrap();
+        let b_sev = MaskBranch::literal(br#""incident":"sev1-nvme""#).unwrap();
+        let mut b_reg_terms: Vec<ByteClass> =
+            br#""region":"eu-west-"#.iter().map(|&b| ByteClass::byte(b)).collect();
+        b_reg_terms.push(ByteClass::ascii_digit());
+        b_reg_terms.push(ByteClass::byte(b'"'));
+        let b_reg = MaskBranch::from_classes(&b_reg_terms).unwrap();
+        let mask_alt = JsonMask::from_branches(alloc::vec![b_err, b_sev, b_reg], true).unwrap();
+        let sigs = mask_alt.to_query_sigs512().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("jtanukison_any_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let manifest = {
+            let mut pb = PackBuilder::create(&dir).unwrap();
+            pb.set_threads(4);
+            pb.add_ndjson_clustered(ndjson.as_bytes(), 8 * 1024, |line| {
+                u8::from(mask_alt.matches(line))
+            })
+            .unwrap();
+            pb.finish().unwrap()
+        };
+
+        let (mut got_pruned, stats_pruned) = parallel_pack_block_query_any(
+            &dir,
+            &manifest,
+            4,
+            &sigs,
+            Some(&mask_alt),
+            |line, _, _, _| extract_u64_after_key(line.as_bytes(), br#""id":"#),
+        )
+        .unwrap();
+        let (mut got_unpruned, _) = parallel_pack_block_query_any(
+            &dir,
+            &manifest,
+            4,
+            &[],
+            Some(&mask_alt),
+            |line, _, _, _| extract_u64_after_key(line.as_bytes(), br#""id":"#),
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        got_pruned.sort_unstable();
+        got_unpruned.sort_unstable();
+        assert_eq!(got_pruned, expected);
+        assert_eq!(got_unpruned, expected);
+        assert!(stats_pruned.pruned_docs > 0);
+        assert!(stats_pruned.bytes_read < stats_pruned.total_pack_bytes / 2);
     }
 }

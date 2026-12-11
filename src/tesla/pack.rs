@@ -4,9 +4,23 @@
 //!
 //! Adapted from `rgx-core::tv::{format, plan}` for JSON/NDJSON document packs:
 //! - Packs (`.tvj`) aggregate documents into contiguous 16 MiB blobs.
-//! - `DocLoc` embeds each document's 512-bit [`JsonSig512`] and structural flags.
+//! - `DocLoc` embeds each document's 512-bit [`JsonSig512`] and structural flags
+//!   ([`DocLoc::ENCODED_SIZE`] = 93 bytes per entry).
 //! - [`cut_units`] enforces the document boundary invariant and skips pruned
 //!   gaps `>= MAX_EXTENT_GAP` (64 KiB) so workers never read or parse them.
+//!
+//! ## Pack Granularity Guidance
+//!
+//! - **Per-document indexing (`PackBuilder::add_document` / `add_ndjson`)** is
+//!   designed for medium/large JSON documents (`>= 16 KiB` each), where 93
+//!   bytes per `DocLoc` is `< 0.6%` manifest overhead and [`MAX_EXTENT_GAP`] can
+//!   open skippable holes. On short NDJSON lines (`~100–256 B`), per-line
+//!   manifests approach the payload size and decode slower than full parsing.
+//! - **Block-packed NDJSON (`add_ndjson_blocks` / `add_ndjson_clustered`)**
+//!   indexes ~64 KiB page blocks (`DEFAULT_BLOCK_BYTES`), shrinking `manifest.tvm`
+//!   by ~500x. Prefer `add_ndjson_clustered` by a low-cardinality routing key
+//!   when matches are uniformly scattered; otherwise 1 hit per 64 KiB block keeps
+//!   every block active.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -29,10 +43,10 @@ pub const UNIT_BYTES: u32 = 1 << 20;
 /// Holes >= 64 KiB left by n-gram pruning end the unit and are never read.
 pub const MAX_EXTENT_GAP: u32 = 64 * 1024;
 
-// --- CRC32 (IEEE 802.3) -----------------------------------------------------
+// --- CRC32 (IEEE 802.3, slice-by-8) -----------------------------------------
 
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
+const CRC32_TABLES: [[u32; 256]; 8] = {
+    let mut tables = [[0u32; 256]; 8];
     let mut i = 0usize;
     while i < 256 {
         let mut c = i as u32;
@@ -45,18 +59,41 @@ const CRC32_TABLE: [u32; 256] = {
             }
             j += 1;
         }
-        table[i] = c;
+        tables[0][i] = c;
         i += 1;
     }
-    table
+    let mut t = 1usize;
+    while t < 8 {
+        let mut i = 0usize;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 };
 
-/// Compute IEEE 802.3 CRC32 over `bytes`.
+/// Compute IEEE 802.3 CRC32 over `bytes` using `#![no_std]` slice-by-8 lookup.
 #[must_use]
 pub fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc = CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+    let (chunks, rest) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let lo = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) ^ crc;
+        let hi = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+        crc = CRC32_TABLES[7][(lo & 0xFF) as usize]
+            ^ CRC32_TABLES[6][((lo >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[5][((lo >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[4][((lo >> 24) & 0xFF) as usize]
+            ^ CRC32_TABLES[3][(hi & 0xFF) as usize]
+            ^ CRC32_TABLES[2][((hi >> 8) & 0xFF) as usize]
+            ^ CRC32_TABLES[1][((hi >> 16) & 0xFF) as usize]
+            ^ CRC32_TABLES[0][((hi >> 24) & 0xFF) as usize];
+    }
+    for &b in rest {
+        crc = CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
     }
     !crc
 }
@@ -313,14 +350,29 @@ pub fn prune_by_ngram(
     locs: &[DocLoc],
     query: Option<&JsonSig512>,
 ) -> (Vec<u32>, usize) {
-    let Some(q) = query else {
+    match query {
+        Some(q) => prune_by_ngram_any(active, locs, core::slice::from_ref(q)),
+        None => (active, 0),
+    }
+}
+
+/// Filter `active` document indices against a disjunction (`OR`) of 512-bit
+/// query signatures.
+///
+/// Returns `(active, 0)` when `queries` is empty.
+pub fn prune_by_ngram_any(
+    active: Vec<u32>,
+    locs: &[DocLoc],
+    queries: &[JsonSig512],
+) -> (Vec<u32>, usize) {
+    if queries.is_empty() {
         return (active, 0);
-    };
+    }
     let mut pruned = 0usize;
     let mut out = Vec::with_capacity(active.len());
     for i in active {
         let d = &locs[i as usize];
-        if d.sig().contains_query(q) {
+        if d.sig().contains_any_query(queries) {
             out.push(i);
         } else {
             pruned += 1;
@@ -431,4 +483,61 @@ fn u32_le(b: &[u8]) -> u32 {
 #[inline]
 fn u64_le(b: &[u8]) -> u64 {
     u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ngram::{build_query512_any, build_sig512};
+    use super::*;
+
+    fn crc32_byte_ref(bytes: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in bytes {
+            crc = CRC32_TABLES[0][((crc ^ u32::from(b)) & 0xFF) as usize] ^ (crc >> 8);
+        }
+        !crc
+    }
+
+    #[test]
+    fn crc32_slice_by_8_matches_ieee_vector_and_reference() {
+        assert_eq!(crc32_ieee(b""), 0x0000_0000);
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        let mut buf = Vec::with_capacity(137);
+        for len in 0..=137usize {
+            buf.clear();
+            for i in 0..len {
+                buf.push((i.wrapping_mul(37) ^ 0xA5) as u8);
+            }
+            assert_eq!(crc32_ieee(&buf), crc32_byte_ref(&buf), "len={len}");
+        }
+    }
+
+    #[test]
+    fn prune_by_ngram_any_keeps_union_and_empty_queries_stand_down() {
+        let texts = [
+            br#"{"id":0,"status":"ok"}"#.as_slice(),
+            br#"{"id":1,"status":"error"}"#.as_slice(),
+            br#"{"id":2,"incident":"sev1"}"#.as_slice(),
+            br#"{"id":3,"status":"warn"}"#.as_slice(),
+        ];
+        let locs: Vec<DocLoc> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, t)| DocLoc {
+                doc_id: i as u64,
+                pack_id: 0,
+                offset: 0,
+                length: t.len() as u64,
+                flags: 0,
+                ngram: build_sig512(t).into_words(),
+            })
+            .collect();
+        let queries = build_query512_any(&[r#""status":"error""#, r#""incident":"sev1""#]).unwrap();
+        let (kept, pruned) = prune_by_ngram_any(alloc::vec![0, 1, 2, 3], &locs, &queries);
+        assert_eq!((kept.as_slice(), pruned), (&[1u32, 2u32][..], 2));
+
+        let (kept_all, pruned_none) = prune_by_ngram_any(alloc::vec![0, 1, 2, 3], &locs, &[]);
+        assert_eq!((kept_all.as_slice(), pruned_none), (&[0, 1, 2, 3][..], 0));
+    }
 }

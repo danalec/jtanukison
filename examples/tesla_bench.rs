@@ -20,7 +20,8 @@ use jtanukison::ondemand::{KeyChoker, Ondemand};
 use jtanukison::tesla::{
     ByteClass, DEFAULT_BLOCK_BYTES, JsonMask, Manifest, MaskBranch, NibblePrefilter, PackBuilder,
     build_query512, extract_u64_after_key, parallel_ndjson_mask_count, parallel_ndjson_mask_slice,
-    parallel_ndjson_slice, parallel_pack_block_query, parallel_pack_query_manifest,
+    parallel_ndjson_slice, parallel_pack_block_query, parallel_pack_block_query_any,
+    parallel_pack_query_manifest,
 };
 use jtanukison::{ParserScratch, Tape, parse_tape_into};
 
@@ -29,6 +30,7 @@ struct CorpusMeta {
     uniform_err: usize,
     burst_sev1: usize,
     lat89xx_or_alert: usize,
+    tv_or_alert: usize,
 }
 
 fn build_corpus(records: usize) -> CorpusMeta {
@@ -36,6 +38,7 @@ fn build_corpus(records: usize) -> CorpusMeta {
     let mut uniform_err = 0usize;
     let mut burst_sev1 = 0usize;
     let mut lat89xx_or_alert = 0usize;
+    let mut tv_or_alert = 0usize;
     for i in 0..records {
         // ~0.5% uniform selective error records ("diodic needle").
         let is_err = i % 200 == 42;
@@ -57,9 +60,14 @@ fn build_corpus(records: usize) -> CorpusMeta {
         if is_err || is_burst || (8900..=8999).contains(&latency) {
             lat89xx_or_alert += 1;
         }
+        let is_eu = i % 333 == 5;
+        let region = if is_eu { "eu-west-1" } else { "us-east-1" };
+        if is_err || is_burst || is_eu {
+            tv_or_alert += 1;
+        }
         let _ = writeln!(
             out,
-            "{{\"id\":{i},\"ts\":{},\"service\":\"auth-gateway-{}\",\"status\":\"{status}\",\"incident\":\"{incident}\",\"latency_us\":{latency},\"region\":\"us-east-1\"}}",
+            "{{\"id\":{i},\"ts\":{},\"service\":\"auth-gateway-{}\",\"status\":\"{status}\",\"incident\":\"{incident}\",\"latency_us\":{latency},\"region\":\"{region}\"}}",
             1_700_000_000u64 + i as u64,
             i % 16,
         );
@@ -69,6 +77,7 @@ fn build_corpus(records: usize) -> CorpusMeta {
         uniform_err,
         burst_sev1,
         lat89xx_or_alert,
+        tv_or_alert,
     }
 }
 
@@ -259,10 +268,24 @@ fn main() {
     let m_perdoc = Manifest::decode(&m_perdoc_raw).unwrap();
     let decode_perdoc_ms = t_d0.elapsed().as_secs_f64() * 1000.0;
 
-    // 3b. 64 KiB Page-Block store (manifest shrinks ~500x!)
+    // 3b. 64 KiB Page-Block store (1T vs multi-thread parallel PackBuilder)
+    let block_1t_dir = std::env::temp_dir().join(format!("jtanukison_tv_block1t_{base_pid}"));
+    let _ = std::fs::remove_dir_all(&block_1t_dir);
+    let t_b1_1t = Instant::now();
+    {
+        let mut pb = PackBuilder::create(&block_1t_dir).unwrap();
+        pb.set_threads(1);
+        pb.add_ndjson_blocks(ndjson.as_bytes(), DEFAULT_BLOCK_BYTES)
+            .unwrap();
+        pb.finish().unwrap();
+    }
+    let build_block_1t_ms = t_b1_1t.elapsed().as_secs_f64() * 1000.0;
+    let _ = std::fs::remove_dir_all(&block_1t_dir);
+
     let t_b1 = Instant::now();
     {
         let mut pb = PackBuilder::create(&block_dir).unwrap();
+        pb.set_threads(threads);
         pb.add_ndjson_blocks(ndjson.as_bytes(), DEFAULT_BLOCK_BYTES)
             .unwrap();
         pb.finish().unwrap();
@@ -273,16 +296,58 @@ fn main() {
     let m_block = Manifest::decode(&m_block_raw).unwrap();
     let decode_block_ms = t_d1.elapsed().as_secs_f64() * 1000.0;
 
-    // 3c. Clustered 64 KiB Page-Block store (routed by status "error" vs "ok")
-    let t_b2 = Instant::now();
+    let b_err_tv = MaskBranch::literal(br#""status":"error""#).unwrap();
+    let b_sev_tv = MaskBranch::literal(br#""incident":"sev1-nvme""#).unwrap();
+    let mut b_reg_terms: Vec<ByteClass> =
+        br#""region":"eu-west-"#.iter().map(|&b| ByteClass::byte(b)).collect();
+    b_reg_terms.push(ByteClass::ascii_digit());
+    b_reg_terms.push(ByteClass::byte(b'"'));
+    let b_reg_tv = MaskBranch::from_classes(&b_reg_terms).unwrap();
+    let mask_tv_or = JsonMask::from_branches(vec![b_err_tv, b_sev_tv, b_reg_tv], true).unwrap();
+
+    // 3c. Clustered 64 KiB Page-Block store (1T vs multi-thread; routed by alt+class matches)
+    let clust_1t_dir = std::env::temp_dir().join(format!("jtanukison_tv_clust1t_{base_pid}"));
+    let _ = std::fs::remove_dir_all(&clust_1t_dir);
+    let t_b2_1t = Instant::now();
     {
-        let mut pb = PackBuilder::create(&clust_dir).unwrap();
+        let mut pb = PackBuilder::create(&clust_1t_dir).unwrap();
+        pb.set_threads(1);
         if ablate_cluster {
             pb.add_ndjson_blocks(ndjson.as_bytes(), DEFAULT_BLOCK_BYTES)
                 .unwrap();
         } else {
             pb.add_ndjson_clustered(ndjson.as_bytes(), DEFAULT_BLOCK_BYTES, |line| {
-                pf.matches(line) as u8
+                if pf.matches(line) {
+                    2u8
+                } else if mask_tv_or.matches(line) {
+                    1u8
+                } else {
+                    0u8
+                }
+            })
+            .unwrap();
+        }
+        pb.finish().unwrap();
+    }
+    let build_clust_1t_ms = t_b2_1t.elapsed().as_secs_f64() * 1000.0;
+    let _ = std::fs::remove_dir_all(&clust_1t_dir);
+
+    let t_b2 = Instant::now();
+    {
+        let mut pb = PackBuilder::create(&clust_dir).unwrap();
+        pb.set_threads(threads);
+        if ablate_cluster {
+            pb.add_ndjson_blocks(ndjson.as_bytes(), DEFAULT_BLOCK_BYTES)
+                .unwrap();
+        } else {
+            pb.add_ndjson_clustered(ndjson.as_bytes(), DEFAULT_BLOCK_BYTES, |line| {
+                if pf.matches(line) {
+                    2u8
+                } else if mask_tv_or.matches(line) {
+                    1u8
+                } else {
+                    0u8
+                }
             })
             .unwrap();
         }
@@ -293,7 +358,7 @@ fn main() {
     let m_clust = Manifest::decode(&m_clust_raw).unwrap();
 
     println!(
-        "\n-- Manifest Scaling: per-doc {:.2} MB ({} locs, decode {:.2} ms, build {:.1} ms) -> block {:.1} KB ({} locs, decode {:.3} ms, build {:.1} ms) --",
+        "\n-- Manifest Scaling: per-doc {:.2} MB ({} locs, decode {:.2} ms, build {:.1} ms) -> block {:.1} KB ({} locs, decode {:.3} ms, build 1T {:.1} ms / {threads}T {:.1} ms) --",
         m_perdoc_raw.len() as f64 / 1e6,
         m_perdoc.docs.len(),
         decode_perdoc_ms,
@@ -301,10 +366,12 @@ fn main() {
         m_block_raw.len() as f64 / 1e3,
         m_block.docs.len(),
         decode_block_ms,
+        build_block_1t_ms,
         build_block_ms,
     );
     println!(
-        "   clustered block build: {:.1} ms ({} locs)",
+        "   clustered block build: 1T {:.1} ms / {threads}T {:.1} ms ({} locs)",
+        build_clust_1t_ms,
         build_clust_ms,
         m_clust.docs.len()
     );
@@ -395,6 +462,23 @@ fn main() {
     clust_u_ids.sort_unstable();
     assert_eq!(clust_u_ids, blk_u_ids);
 
+    let alt_sigs_owned = mask_tv_or.to_query_sigs512().unwrap();
+    let alt_sigs: &[jtanukison::tesla::JsonSig512] =
+        if ablate_ngram { &[] } else { &alt_sigs_owned };
+    let (clust_alt_secs, (mut clust_alt_ids, clust_alt_stats)) = best_of(7, || {
+        parallel_pack_block_query_any(
+            &clust_dir,
+            &m_clust,
+            threads,
+            alt_sigs,
+            (!ablate_mask).then_some(&mask_tv_or),
+            |line, _, _, _| extract_u64_after_key(line.as_bytes(), br#""id":"#),
+        )
+        .unwrap()
+    });
+    clust_alt_ids.sort_unstable();
+    assert_eq!(clust_alt_ids.len(), corpus.tv_or_alert);
+
     for d in [&perdoc_dir, &block_dir, &clust_dir] {
         let _ = std::fs::remove_dir_all(d);
     }
@@ -434,5 +518,14 @@ fn main() {
         clust_u_stats.total_docs,
         clust_u_stats.bytes_read as f64 / 1e6,
         clust_u_ids.len(),
+    );
+    println!(
+        "{threads}T Clustered-64K OR Query (alt):   {:7.2} ms  {:6.2} GB/s  (pruned {}/{}, read {:.2} MB, hits = {})",
+        clust_alt_secs * 1000.0,
+        (bytes as f64 / 1e9) / clust_alt_secs,
+        clust_alt_stats.pruned_docs,
+        clust_alt_stats.total_docs,
+        clust_alt_stats.bytes_read as f64 / 1e6,
+        clust_alt_ids.len(),
     );
 }

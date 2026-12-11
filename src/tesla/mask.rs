@@ -12,10 +12,20 @@
 //!   in a 64-byte block are zero, class-table lookups are skipped entirely.
 //! - On NDJSON buffers, the SIMD mask runs *before* newline cutting (`for_each_matching_line`),
 //!   eliminating per-line `memchr_newline` overhead on rejected blocks.
+//!
+//! ## Raw-Byte Matching Contract
+//!
+//! `JsonMask` operates directly over raw UTF-8 bytes without parsing or
+//! normalizing JSON whitespace or escapes. Compact canonical patterns such as
+//! `"status":"error"` assume matching records omit spaces around `:` and do not
+//! escape characters via `\uXXXX`; nested objects or string values containing
+//! `"status":"error"` will also match. When records are not schema-unambiguous
+//! or compact, treat `JsonMask` as a prefilter (`decides = false`) and validate
+//! matching lines with `Ondemand`, `Tape`, or `query`.
 
 use alloc::vec::Vec;
 
-use super::ngram::RANK;
+use super::ngram::{JsonSig512, RANK};
 use super::prefilter::memchr_newline;
 #[cfg(all(
     any(target_arch = "x86_64", target_arch = "x86"),
@@ -293,6 +303,10 @@ impl MaskBranch {
 
 /// OR-of-ANDs diodic SIMD prefilter with optional completeness (`decides`)
 /// and post-mask NDJSON line cutting.
+///
+/// Matches raw UTF-8 bytes (no whitespace normalization or `\uXXXX` escape
+/// decoding). Pair with `Ondemand` or `Tape` when structural nesting or
+/// non-canonical formatting must be validated.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct JsonMask {
     branches: Vec<MaskBranch>,
@@ -368,6 +382,55 @@ impl JsonMask {
     #[must_use]
     pub fn max_shift(&self) -> usize {
         self.max_shift
+    }
+
+    /// Derive one 512-bit n-gram query signature per branch from contiguous
+    /// fixed-byte runs of length `>= 4` in each [`MaskBranch::singles`].
+    ///
+    /// Works for both exact literal branches and mixed literal + [`ByteClass`]
+    /// branches (for example, `"latency_us":89[0-9][0-9](,|})`). Returns `None`
+    /// if any branch lacks a non-noise 4-gram run, preserving zero false
+    /// negatives for `.tvj` pruning.
+    #[must_use]
+    pub fn to_query_sigs512(&self) -> Option<Vec<JsonSig512>> {
+        if self.branches.is_empty() {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.branches.len());
+        for b in &self.branches {
+            if b.singles.len() < 4 {
+                return None;
+            }
+            let mut singles = b.singles.clone();
+            singles.sort_unstable_by_key(|&(shift, _)| shift);
+            let mut sig = JsonSig512::default();
+            let mut run = Vec::with_capacity(singles.len());
+            let mut prev_shift: Option<u8> = None;
+            for &(shift, byte) in &singles {
+                if let Some(prev) = prev_shift
+                    && shift != prev.wrapping_add(1)
+                {
+                    if run.len() >= 4 {
+                        for w in run.windows(4) {
+                            sig.insert_ngram(w);
+                        }
+                    }
+                    run.clear();
+                }
+                run.push(byte);
+                prev_shift = Some(shift);
+            }
+            if run.len() >= 4 {
+                for w in run.windows(4) {
+                    sig.insert_ngram(w);
+                }
+            }
+            if sig.is_zero() {
+                return None;
+            }
+            out.push(sig);
+        }
+        Some(out)
     }
 
     /// Scalar reference predicate at byte offset `pos`.
@@ -1132,6 +1195,11 @@ impl JsonMask {
     /// Direct settlement helper for [`JsonMask::decides`]: counts distinct
     /// lines with at least one valid (unescaped-quote-checked) match without
     /// running Stage 1 or Stage 2.
+    ///
+    /// Assumes lines follow the raw-byte layout encoded in this mask and that
+    /// matches inside nested objects or escaped string payloads do not cause
+    /// ambiguity; use [`JsonMask::for_each_matching_line`] + `Ondemand`/`Tape`
+    /// otherwise.
     #[must_use]
     pub fn count_decided_lines(&self, buf: &[u8]) -> usize {
         let mut count = 0usize;
@@ -1712,5 +1780,42 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn to_query_sigs512_supports_mixed_branches_and_bails_on_short_branch() {
+        use super::super::ngram::build_sig512;
+
+        let b_lit = MaskBranch::literal(br#""status":"error""#).unwrap();
+        let mut mixed_terms: Vec<ByteClass> =
+            br#""latency_us":89"#.iter().map(|&b| ByteClass::byte(b)).collect();
+        mixed_terms.push(ByteClass::ascii_digit());
+        mixed_terms.push(ByteClass::ascii_digit());
+        mixed_terms.push(ByteClass::from_bytes(b",}"));
+        let b_mixed = MaskBranch::from_classes(&mixed_terms).unwrap();
+
+        let mask = JsonMask::from_branches(alloc::vec![b_lit.clone(), b_mixed], true).unwrap();
+        let sigs = mask
+            .to_query_sigs512()
+            .expect("both branches >= 4 fixed bytes");
+        assert_eq!(sigs.len(), 2);
+
+        for sample in [
+            br#"{"id":1,"status":"error","latency_us":12}"#.as_slice(),
+            br#"{"id":2,"status":"ok","latency_us":8942}"#.as_slice(),
+            br#"{"id":3,"status":"ok","latency_us":8900,"x":1}"#.as_slice(),
+        ] {
+            assert!(mask.matches(sample));
+            assert!(build_sig512(sample).contains_any_query(&sigs));
+        }
+
+        let miss = br#"{"id":4,"status":"ok","latency_us":1200}"#;
+        assert!(!mask.matches(miss));
+        assert!(!build_sig512(miss).contains_any_query(&sigs));
+
+        // Short branch (< 4 contiguous fixed bytes) must disable pruning cleanly.
+        let b_short = MaskBranch::literal(b"err").unwrap();
+        let unprunable = JsonMask::from_branches(alloc::vec![b_lit, b_short], true).unwrap();
+        assert!(unprunable.to_query_sigs512().is_none());
     }
 }
