@@ -1,63 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Tests for the structural scanner.
-//!
-//! The load-bearing idea here is that there are **three** implementations of
-//! the predicate — the byte-at-a-time [`scan_scalar`], the portable 64-byte
-//! [`scan_swar`], and the AVX2 path — plus a fourth, [`oracle`], transcribed
-//! from RFC 8259 without looking at any of them. Every hostile input below is
-//! run through all four and the outputs compared bit for bit.
-//!
-//! The corpus is chosen from the ways this specific algorithm can be wrong,
-//! not from the ways parsers in general go wrong:
-//!
-//! * a backslash run that starts in one 64-byte block and ends in the next,
-//!   at every length and every offset around the boundary;
-//! * a quote or a structural byte at every offset across four block
-//!   boundaries, inside and outside a string, so the two carry bits are
-//!   exercised on both sides;
-//! * a byte that is structural in one row of the nibble grid and content in
-//!   another (`0x2A` shares a row with `,`, `0x3A` shares a low nibble with
-//!   `0x0A`) — the pairs that defeat a single lookup pair;
-//! * bytes `>= 0x80`, including the multi-byte UTF-8 of a string's contents
-//!   and a sequence split across a block boundary;
-//! * unterminated strings, an escaped quote outside any string (which the
-//!   output must *not* report as a delimiter), and empty strings.
-
-use alloc::string::String;
-use alloc::vec;
-use alloc::vec::Vec;
-
+//! Tests for the structural scanner: oracle parity across scalar, SWAR, AVX2, SSE4.2, and AVX-512.
 use super::*;
-
-// ---------------------------------------------------------------------------
-// The oracle
-// ---------------------------------------------------------------------------
-
-/// The predicate, transcribed from RFC 8259. Deliberately written without
-/// looking at any implementation in this module: it classifies bytes with a
-/// literal `matches!`, keeps the backslash run as a *count* rather than a
-/// parity, and reorders nothing.
+use crate::fuzzkit::Rng;
+use alloc::{format, string::String, vec, vec::Vec};
+fn is_punctuation_or_space(b: u8) -> bool {
+    matches!(
+        b,
+        b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b'[' | b']' | b':' | b','
+    )
+}
+impl BitSet {
+    fn set(&mut self, i: usize) {
+        self.words[i / 64] |= 1u64 << (i % 64);
+        self.any = true;
+    }
+}
 fn oracle(bytes: &[u8]) -> StructuralIndex {
-    let mut structural = BitSet::with_len(bytes.len());
-    let mut quote = BitSet::with_len(bytes.len());
-    let mut in_string = false;
-    let mut run = 0usize;
-
+    let (mut structural, mut quote) =
+        (BitSet::with_len(bytes.len()), BitSet::with_len(bytes.len()));
+    let (mut in_string, mut run) = (false, 0usize);
     for (i, &b) in bytes.iter().enumerate() {
-        let mut is_structural = false;
-        let mut is_quote = false;
-        // The run that ends at the *previous* byte decides whether this
-        // quote is escaped. Reading it before the reset below is the whole
-        // test: an oracle that clears the counter and then asks whether it
-        // was even has quietly decided every quote opens a string.
         let escaped = run % 2 == 1;
         match b {
             b'"' => {
                 run = 0;
                 if !escaped {
-                    is_quote = true;
-                    is_structural = true;
+                    quote.set(i);
+                    structural.set(i);
                     in_string = !in_string;
                 }
             }
@@ -65,18 +35,11 @@ fn oracle(bytes: &[u8]) -> StructuralIndex {
             _ => {
                 run = 0;
                 if !in_string && is_punctuation_or_space(b) {
-                    is_structural = true;
+                    structural.set(i);
                 }
             }
         }
-        if is_structural {
-            structural.set(i);
-        }
-        if is_quote {
-            quote.set(i);
-        }
     }
-
     StructuralIndex {
         structural,
         quote,
@@ -84,1562 +47,716 @@ fn oracle(bytes: &[u8]) -> StructuralIndex {
         end_in_string: in_string,
     }
 }
-
-/// RFC 8259's structural characters and whitespace, written out by hand so
-/// that it is a second opinion on [`CLASS_TABLE`] rather than a copy of it.
-fn is_punctuation_or_space(b: u8) -> bool {
-    matches!(
-        b,
-        b' ' | b'\t' | b'\n' | b'\r' | b'{' | b'}' | b'[' | b']' | b':' | b','
-    )
-}
-
-// ---------------------------------------------------------------------------
-// Harness
-// ---------------------------------------------------------------------------
-
-/// The AVX2 path, or `None` if this CPU cannot run it.
-///
-/// The AVX2 module exists only on x86_64, and on every other target the
-/// answer is `None` for the same reason it is `None` on an x86_64 without the
-/// feature: there is no vector path to run. The helper is defined on every
-/// target so the corpus is the same corpus everywhere -- what changes is the
-/// number of implementations it holds against the oracle.
-#[cfg(target_arch = "x86_64")]
-fn avx2_scan(bytes: &[u8]) -> Option<StructuralIndex> {
-    if has_avx2_pclmulqdq() {
-        // SAFETY: `has_avx2_pclmulqdq` just reported both features, which is
-        // the precondition of `scan_avx2`; see its documentation.
-        return Some(unsafe { avx2::scan_avx2(bytes) });
-    }
-    None
-}
-
-/// The AVX2 path on a target that has none. See [`avx2_scan`].
-#[cfg(not(target_arch = "x86_64"))]
-fn avx2_scan(_bytes: &[u8]) -> Option<StructuralIndex> {
-    None
-}
-
-#[cfg(target_arch = "x86_64")]
-fn avx512_scan(bytes: &[u8]) -> Option<StructuralIndex> {
-    if has_avx512_json() {
-        // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
-        return Some(unsafe { avx512::scan_avx512(bytes) });
-    }
-    None
-}
-
-#[cfg(not(target_arch = "x86_64"))]
-fn avx512_scan(_bytes: &[u8]) -> Option<StructuralIndex> {
-    None
-}
-
 #[test]
 fn cpuid_detection_matches_the_std_macro() {
-    // The dispatch reads the hand-written CPUID/XGETBV probe in every build,
-    // `std` or not, so the standard library's answer is the one this crate is
-    // measured against. The probe lives in `crate::detect` and is tested
-    // against the standard library there; what is checked here is the half
-    // that is this module's own: the vector path is callable exactly when the
-    // detection says it is. A no_std build that dispatched on a detection
-    // that disagrees with `std`'s would trap on a kernel that reports AVX2
-    // without saving the YMM state.
     #[cfg(all(target_arch = "x86_64", feature = "std"))]
     {
-        assert_eq!(has_avx2(), std::is_x86_feature_detected!("avx2"));
-        assert_eq!(crate::detect::avx2(), std::is_x86_feature_detected!("avx2"));
+        use std::is_x86_feature_detected as det;
         assert_eq!(
-            crate::detect::pclmulqdq(),
-            std::is_x86_feature_detected!("pclmulqdq")
+            (has_avx2(), crate::detect::avx2()),
+            (det!("avx2"), det!("avx2"))
         );
-        assert_eq!(
-            has_avx2_pclmulqdq(),
-            std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("pclmulqdq"),
-        );
+        assert_eq!(crate::detect::pclmulqdq(), det!("pclmulqdq"));
+        assert_eq!(has_avx2_pclmulqdq(), det!("avx2") && det!("pclmulqdq"));
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // Whatever the answer, the vector path is callable exactly when it is
-        // said to be.
-        assert_eq!(avx2_scan(b"{}").is_some(), has_avx2_pclmulqdq());
+        assert_eq!(
+            has_avx2_pclmulqdq()
+                .then(|| unsafe { avx2::scan_avx2(b"{}") })
+                .is_some(),
+            has_avx2_pclmulqdq()
+        );
         assert_eq!(
             has_avx2_pclmulqdq(),
-            crate::detect::avx2() && crate::detect::pclmulqdq(),
+            crate::detect::avx2() && crate::detect::pclmulqdq()
         );
     }
 }
-
-/// The first byte at which two results disagree, if any.
 fn first_difference(want: &StructuralIndex, got: &StructuralIndex) -> Option<usize> {
     (0..want.len).find(|&i| {
         want.structural.contains(i) != got.structural.contains(i)
             || want.quote.contains(i) != got.quote.contains(i)
     })
 }
-
-/// A short, printable sketch of an input, for a failure message.
-///
-/// No `format!`: a `for` loop pushing a hex table is a few hundred
-/// nanoseconds, and this is on the path of a failure in a corpus of tens of
-/// thousands of inputs.
 fn sketch(input: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    out.push_str("len ");
-    push_usize(&mut out, input.len());
-    out.push_str(" [");
+    let mut s = String::new();
     for &b in input.iter().take(48) {
         match b {
-            b' '..=b'~' => out.push(b as char),
-            b'\n' => out.push_str("\\n"),
-            b'\r' => out.push_str("\\r"),
-            b'\t' => out.push_str("\\t"),
-            _ => {
-                out.push_str("\\x");
-                out.push(HEX[usize::from(b >> 4)] as char);
-                out.push(HEX[usize::from(b & 0x0F)] as char);
-            }
+            b' '..=b'~' => s.push(b as char),
+            b'\n' => s.push_str("\\n"),
+            b'\r' => s.push_str("\\r"),
+            b'\t' => s.push_str("\\t"),
+            _ => s.push_str(&format!("\\x{b:02x}")),
         }
     }
-    if input.len() > 48 {
-        out.push_str("...");
-    }
-    out.push(']');
-    out
+    let tail = if input.len() > 48 { "..." } else { "" };
+    format!("len {} [{s}{tail}]", input.len())
 }
-
-fn push_usize(out: &mut String, mut v: usize) {
-    let mut digits = [0u8; 20];
-    let mut n = 0;
-    loop {
-        digits[n] = b'0' + (v % 10) as u8;
-        n += 1;
-        v /= 10;
-        if v == 0 {
-            break;
-        }
-    }
-    for &d in digits[..n].iter().rev() {
-        out.push(d as char);
-    }
-}
-
 fn assert_same(name: &str, got: &StructuralIndex, want: &StructuralIndex, input: &[u8]) {
-    if got == want {
-        return;
-    }
-    let at = first_difference(want, got);
-    let in_string_want = at.map(|i| want.structural.contains(i));
-    let in_string_got = at.map(|i| got.structural.contains(i));
-    let quote_want = at.map(|i| want.quote.contains(i));
-    let quote_got = at.map(|i| got.quote.contains(i));
-    panic!(
-        "{name} disagrees with the oracle at byte {at:?} (structural {in_string_want:?} vs \
-         {in_string_got:?}, quote {quote_want:?} vs {quote_got:?}); end_in_string {} vs {}; \
-         input {}",
+    assert!(
+        got == want,
+        "{name} disagrees at {:?} ({} vs {}) on {}",
+        first_difference(want, got),
         want.end_in_string,
         got.end_in_string,
-        sketch(input),
+        sketch(input)
     );
 }
-
-/// Every implementation, on one input.
 fn assert_agree(input: &[u8]) {
     let want = oracle(input);
-    assert_same("scan_scalar", &scan_scalar(input), &want, input);
-    assert_same("scan_swar", &scan_swar(input), &want, input);
-    assert_same("scan", &scan(input), &want, input);
-    if let Some(got) = avx2_scan(input) {
-        assert_same("scan_avx2", &got, &want, input);
-    }
-    if let Some(got) = avx512_scan(input) {
-        assert_same("scan_avx512", &got, &want, input);
+    for (name, got) in [
+        ("scan_scalar", scan_scalar(input)),
+        ("scan_swar", scan_swar(input)),
+        ("scan", scan(input)),
+    ] {
+        assert_same(name, &got, &want, input);
     }
     let mut c_scalar = CompactIndex::new();
     scan_compact_scalar_into(input, &mut c_scalar);
     #[cfg(target_arch = "x86_64")]
     {
-        if has_avx2_pclmulqdq() {
-            let mut c_avx2 = CompactIndex::new();
-            // SAFETY: checked `has_avx2_pclmulqdq()`.
-            unsafe { avx2::scan_compact_avx2_into(input, &mut c_avx2) };
-            assert_eq!(
-                c_avx2,
-                c_scalar,
-                "compact avx2 vs scalar on {}",
-                sketch(input)
-            );
+        macro_rules! check_x86 {
+            ($cond:expr, $sfn:expr, $c_fn:expr, $nm:literal) => {
+                if $cond {
+                    assert_same($nm, &unsafe { $sfn(input) }, &want, input);
+                    let mut cx = CompactIndex::new();
+                    unsafe { $c_fn(input, CompactSink::<true, true>::new(&mut cx, input.len())) };
+                    assert_eq!(cx, c_scalar, "compact {} on {}", $nm, sketch(input));
+                }
+            };
         }
-        if has_avx512_json() {
-            let mut c_avx512 = CompactIndex::new();
-            // SAFETY: checked `has_avx512_json()`.
-            unsafe { avx512::scan_compact_avx512_into(input, &mut c_avx512) };
-            assert_eq!(
-                c_avx512,
-                c_scalar,
-                "compact avx512 vs scalar on {}",
-                sketch(input)
-            );
-        }
+        check_x86!(
+            has_avx2_pclmulqdq(),
+            avx2::scan_avx2,
+            avx2::scan_sink,
+            "scan_avx2"
+        );
+        check_x86!(
+            has_avx512_json(),
+            avx512::scan_avx512,
+            avx512::scan_sink,
+            "scan_avx512"
+        );
     }
-    // Whatever the corpus, no byte inside a string is ever structural, and no
-    // two adjacent quotes can both open a string.
-    assert_string_invariant(input, &want);
-}
-
-/// A property that follows from the definition rather than from any of the
-/// three implementations: between an opening quote and its closing quote
-/// there is nothing structural.
-///
-/// The delimiter quotes alternate open, close, open... because the state
-/// starts outside a string, so a position is inside a string exactly when it
-/// lies strictly between an even-indexed quote and the one after it. Both
-/// sets are walked in order, which keeps this linear -- the naive version,
-/// testing every byte of every span, is quadratic and turned the corpus from
-/// a second into a minute.
-fn assert_string_invariant(input: &[u8], index: &StructuralIndex) {
-    let quotes: Vec<usize> = index.quote_positions().collect();
-    let mut j = 0usize; // the open quote of the span under consideration
-    for i in index.structural_positions() {
-        // Skip spans that closed strictly before `i`.
+    let (quotes, mut j): (Vec<usize>, usize) = (want.quote_positions().collect(), 0);
+    for i in want.structural_positions() {
         while j + 1 < quotes.len() && quotes[j + 1] < i {
             j += 2;
         }
-        if j + 1 < quotes.len() && quotes[j] < i && i < quotes[j + 1] {
-            panic!(
-                "byte {i} ({:#04x}) is structural inside the string opened at {} and closed at \
-                 {}; input {}",
-                input[i],
-                quotes[j],
-                quotes[j + 1],
-                sketch(input),
-            );
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// A deterministic PRNG, so a failure is always reproducible.
-// ---------------------------------------------------------------------------
-
-struct Rng(u64);
-
-impl Rng {
-    fn new(seed: u64) -> Self {
-        Self(seed | 1)
-    }
-    fn next_u64(&mut self) -> u64 {
-        let mut x = self.0;
-        x ^= x >> 12;
-        x ^= x << 25;
-        x ^= x >> 27;
-        self.0 = x;
-        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-    }
-    fn byte(&mut self) -> u8 {
-        (self.next_u64() >> 33) as u8
-    }
-    fn below(&mut self, n: usize) -> usize {
-        ((self.next_u64() >> 1) % n as u64) as usize
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Classification
-// ---------------------------------------------------------------------------
-
-#[test]
-fn class_table_matches_a_hand_written_match_for_every_byte() {
-    for b in 0..=255u8 {
-        let expected = if b == b'"' {
-            CLASS_QUOTE
-        } else if b == b'\\' {
-            CLASS_BACKSLASH
-        } else if is_punctuation_or_space(b) {
-            CLASS_STRUCTURAL
-        } else {
-            CLASS_OTHER
-        };
-        assert_eq!(CLASS_TABLE[b as usize], expected, "byte {b:#04x}");
-        assert_eq!(class_of(b), expected, "byte {b:#04x}");
-    }
-}
-
-#[test]
-fn whitespace_and_punctuation_agree_with_the_table() {
-    for b in 0..=255u8 {
-        assert_eq!(
-            is_whitespace(b),
-            matches!(b, b' ' | b'\t' | b'\n' | b'\r'),
-            "byte {b:#04x}",
+        assert!(
+            !(j + 1 < quotes.len() && quotes[j] < i && i < quotes[j + 1]),
+            "byte {i} inside [{}..{}]: {}",
+            quotes[j],
+            quotes[j + 1],
+            sketch(input)
         );
     }
 }
-
 #[test]
-fn each_rectangle_selects_exactly_the_bytes_it_documents() {
-    for (name, rect, expected) in RECTANGLES {
-        let selected = rect_bytes(rect);
+fn tables_and_classify16_invariants() {
+    for b in 0..=255u8 {
+        let exp = match b {
+            b'"' => CLASS_QUOTE,
+            b'\\' => CLASS_BACKSLASH,
+            _ if is_punctuation_or_space(b) => CLASS_STRUCTURAL,
+            _ => CLASS_OTHER,
+        };
+        assert_eq!(
+            (CLASS_TABLE[b as usize], class_of(b)),
+            (exp, exp),
+            "byte {b:#04x}"
+        );
+        assert_eq!(
+            is_whitespace(b),
+            matches!(b, b' ' | b'\t' | b'\n' | b'\r'),
+            "ws {b:#04x}"
+        );
+    }
+    #[allow(clippy::type_complexity)]
+    #[rustfmt::skip]
+    const RECTS: [(&str, ([u8; 16], [u8; 16]), &[u8]); 6] = [
+        ("space", RECT_SPACE, &[0x20]), ("ctrl-ws", RECT_CTRL_WS, &[0x09, 0x0A, 0x0D]), ("comma", RECT_COMMA, &[0x2C]),
+        ("colon", RECT_COLON, &[0x3A]), ("bracket", RECT_BRACKET, &[0x5B, 0x5D, 0x7B, 0x7D]), ("quote", RECT_QUOTE, &[0x22]),
+    ];
+    for (name, r, exp) in RECTS {
         let mut want = [0u8; 256];
-        for &b in expected {
+        for &b in exp {
             want[b as usize] = 0xFF;
         }
-        for b in 0..256usize {
-            assert_eq!(selected[b], want[b], "rectangle {name}, byte {b:#04x}");
-        }
+        assert_eq!(rect_bytes(r), want, "rectangle {name}");
+        assert!(
+            r.1[8..].iter().all(|&v| v == 0)
+                && (0x80..=0xFFu8).all(|b| rect_bytes(r)[b as usize] == 0)
+        );
     }
-}
-
-#[test]
-fn the_planes_reconstruct_the_class_table() {
-    // What the vector path computes: one OR of five rectangles for the
-    // structural plane, one rectangle for the quote plane, compared against
-    // the 256-entry table the scalar path uses. If a rectangle over-selected
-    // — `0x2A` for the comma, say — this is where it shows.
-    let mut structural = [0u8; 256];
-    let mut quote = [0u8; 256];
-    for rect in [
+    let mut st = [0u8; 256];
+    for r in [
         RECT_SPACE,
         RECT_CTRL_WS,
         RECT_COMMA,
         RECT_COLON,
         RECT_BRACKET,
     ] {
-        let selected = rect_bytes(rect);
-        for b in 0..256usize {
-            structural[b] |= selected[b];
+        for (s, x) in st.iter_mut().zip(rect_bytes(r)) {
+            *s |= x;
         }
     }
-    quote.copy_from_slice(&rect_bytes(RECT_QUOTE));
+    let q = rect_bytes(RECT_QUOTE);
     for b in 0..=255u8 {
-        let class = CLASS_TABLE[b as usize];
+        let c = CLASS_TABLE[b as usize];
         assert_eq!(
-            structural[b as usize],
-            if class == CLASS_STRUCTURAL {
-                0xFF
-            } else {
-                0x00
-            },
-            "structural plane, byte {b:#04x}",
+            (st[b as usize] != 0, q[b as usize] != 0),
+            (c == CLASS_STRUCTURAL, c == CLASS_QUOTE)
         );
-        assert_eq!(
-            quote[b as usize],
-            if class == CLASS_QUOTE { 0xFF } else { 0x00 },
-            "quote plane, byte {b:#04x}",
-        );
-        // And the backslash is in neither plane, which is the property the
-        // two masked comparisons got wrong: `CLASS_BACKSLASH & CLASS_STRUCTURAL`
-        // is non-zero, so a `&` test puts every backslash in the structural
-        // plane and the quote plane too, which turns a lone `\` into a
-        // string delimiter.
-        if class == CLASS_BACKSLASH {
-            assert_eq!(b, b'\\');
-            assert_eq!(
-                structural[b as usize] | quote[b as usize],
-                0,
-                "backslash {b:#04x}"
-            );
+        if c == CLASS_BACKSLASH {
+            assert_eq!((b, st[b as usize] | q[b as usize]), (b'\\', 0));
+        } else {
+            assert!(c <= 2);
         }
     }
-}
-
-#[test]
-fn class_codes_are_compared_not_masked() {
-    // `CLASS_BACKSLASH` is `0b11`, so masking it with the other two constants
-    // is non-zero. This is a property of the encoding, asserted so that the
-    // choice is a decision rather than an accident: any future change that
-    // makes the codes maskable has to update every `class & ...` in the
-    // module, and this is where that would show up first.
-    assert_eq!(CLASS_BACKSLASH & CLASS_STRUCTURAL, 0b01);
-    assert_eq!(CLASS_BACKSLASH & CLASS_QUOTE, 0b10);
-    // The codes the two planes produce are exactly 0, 1 and 2.
-    for b in 0..=255u8 {
-        if CLASS_TABLE[b as usize] != CLASS_BACKSLASH {
-            assert!(CLASS_TABLE[b as usize] <= 2, "byte {b:#04x}");
-        }
-    }
-    // `classify16` is the one place that packs all three, and it agrees with
-    // the planes plus the separate backslash mask.
-    let mut window = [b'.'; 16];
-    for (i, slot) in window.iter_mut().enumerate() {
-        *slot = match i % 4 {
-            0 => b'\\',
-            1 => b'"',
-            2 => b'{',
-            _ => b' ',
-        };
-    }
-    let got = classify16(&window);
-    assert_eq!(got.backslash, 0b0001_0001_0001_0001);
-    for i in 0..16usize {
-        let code = (got.code >> (2 * i)) & 0b11;
-        let want = match CLASS_TABLE[window[i] as usize] {
-            CLASS_BACKSLASH => 3,
-            CLASS_QUOTE => 2,
-            CLASS_STRUCTURAL => 1,
-            _ => 0,
-        };
-        assert_eq!(code, want, "byte {i} ({:#04x})", window[i]);
-    }
-}
-
-#[test]
-fn hi_nibble_rows_above_7_are_inert() {
-    // `pshufb` takes the low nibble of the index and zeroes the lane when bit
-    // 7 is set, so a table entry can only ever be reached through a 4-bit
-    // index. The other half of the hazard is the *high* nibble: `b >> 4` is
-    // in `0..=15` for every `u8`, but the rows `8..=15` — every byte that can
-    // appear in UTF-8 — must select nothing, or a continuation byte would
-    // land in a structural class.
-    for (name, (_, hi), _) in RECTANGLES {
-        for (row, &val) in hi.iter().enumerate().skip(8) {
-            assert_eq!(val, 0, "rectangle {name} has a row for high nibble {row}");
-        }
-    }
-    for b in 0x80..=0xFFu8 {
-        for (name, rect, _) in RECTANGLES {
-            assert_eq!(
-                rect_bytes(rect)[b as usize],
-                0,
-                "rectangle {name} selects the non-ASCII byte {b:#04x}",
-            );
-        }
-    }
-    // And the two nibbles really do partition the byte into indices that
-    // address a 16-entry table. This was two `assert!((b & 0x0F) < 16)`
-    // tautologies -- a 4-bit mask on a u8 is always under 16, so neither
-    // line could fail. What is worth pinning is the split itself, and that
-    // the halves reconstruct the byte.
-    for b in 0..=255u8 {
-        let hi = (b >> 4) as usize;
-        let lo = (b & 0x0F) as usize;
-        assert!(
-            (0..16).contains(&hi) && (0..16).contains(&lo),
-            "byte {b:#04x} split into {hi},{lo}, outside a 16-entry table"
+    assert_eq!(
+        (
+            CLASS_BACKSLASH & CLASS_STRUCTURAL,
+            CLASS_BACKSLASH & CLASS_QUOTE
+        ),
+        (0b01, 0b10)
+    );
+    #[rustfmt::skip]
+    let w: [u8; 16] = [b'{', b'"', b'a', b'\\', b'"', b'b', b':', 0x20, 0x09, 0x0A, 0x0D, 0x2C, 0x5B, 0x5D, 0xC3, 0xA9];
+    let g = classify16(&w);
+    for (i, &b) in w.iter().enumerate() {
+        let got = (
+            ((g.code >> (2 * i)) & 0b11) as u8,
+            (g.whitespace >> i) & 1 == 1,
+            (g.backslash >> i) & 1 == 1,
         );
-        assert_eq!(
-            (hi << 4) | lo,
-            usize::from(b),
-            "nibble split must round-trip"
-        );
+        assert_eq!(got, (CLASS_TABLE[b as usize], is_whitespace(b), b == b'\\'));
     }
+    assert_eq!(g.code >> 30, 0);
 }
-
-#[test]
-fn classify16_packs_two_bits_per_byte() {
-    let window: [u8; 16] = [
-        b'{', b'"', b'a', b'\\', b'"', b'b', b':', 0x20, 0x09, 0x0A, 0x0D, 0x2C, 0x5B, 0x5D, 0xC3,
-        0xA9,
-    ];
-    let got = classify16(&window);
-    for (i, &b) in window.iter().enumerate() {
-        let want = CLASS_TABLE[b as usize];
-        let packed = ((got.code >> (2 * i)) & 0b11) as u8;
-        assert_eq!(packed, want, "byte {i} ({b:#04x}) packs as {packed}");
-        assert_eq!(
-            got.whitespace >> i & 1 == 1,
-            is_whitespace(b),
-            "whitespace, byte {i}"
-        );
-        assert_eq!(
-            got.backslash >> i & 1 == 1,
-            b == b'\\',
-            "backslash, byte {i}"
-        );
-    }
-    // The 16 bytes are 32 bits, and the top byte's code occupies the top two.
-    assert_eq!(got.code >> 30, 0);
-}
-
-/// The vector classification against the 256-entry table, on every window.
-///
-/// x86_64 only: `classify16_avx2` is the vector counterpart of `classify16`,
-/// and there is no vector counterpart on a target without AVX2 -- the scalar
-/// `classify16` *is* the implementation there, so there is nothing to hold it
-/// against.
 #[cfg(target_arch = "x86_64")]
 #[test]
-fn classify16_avx2_agrees_with_classify16_on_every_window() {
-    // Every byte value at every position, so the tables are compared against
-    // the 256-entry table in all 16 lanes and not only in the first.
-    for offset in 0..16usize {
-        for value in 0..=255u8 {
-            let mut window = [b'.'; 16];
-            window[offset] = value;
-            assert_eq!(
-                classify16_avx2(&window),
-                classify16(&window),
-                "window {window:?}",
-            );
+fn classify16_avx2_and_clmul_match_reference() {
+    for off in 0..16usize {
+        for val in 0..=255u8 {
+            let mut w = [b'.'; 16];
+            w[off] = val;
+            assert_eq!(classify16_avx2(&w), classify16(&w));
         }
     }
-    // And a sweep of the whole byte range laid out across 16 lanes at once.
     for base in (0..=240u16).step_by(16) {
-        let mut window = [0u8; 16];
-        for (i, slot) in window.iter_mut().enumerate() {
-            *slot = (base as u8).wrapping_add(i as u8);
+        let w: [u8; 16] = core::array::from_fn(|i| (base as u8).wrapping_add(i as u8));
+        assert_eq!(classify16_avx2(&w), classify16(&w));
+    }
+    if has_avx2_pclmulqdq() {
+        let mut rng = Rng::new(0xC1E5_5EED_0000_0001);
+        for _ in 0..5000 {
+            let x = rng.next_u64();
+            assert_eq!(unsafe { avx2::prefix_xor_clmul(x) }, prefix_xor(x));
         }
-        assert_eq!(
-            classify16_avx2(&window),
-            classify16(&window),
-            "window {window:?}"
-        );
+        for x in [
+            0,
+            1,
+            u64::MAX,
+            1 << 63,
+            0x5555_5555_5555_5555,
+            0xAAAA_AAAA_AAAA_AAAA,
+        ] {
+            assert_eq!(unsafe { avx2::prefix_xor_clmul(x) }, prefix_xor(x));
+        }
     }
 }
-
-// ---------------------------------------------------------------------------
-// The prefix-XOR, the two ways
-// ---------------------------------------------------------------------------
-
 #[test]
 fn prefix_xor_is_an_inclusive_prefix_parity() {
     let mut rng = Rng::new(0x5EED_1234_ABCD_0001);
     for _ in 0..2000 {
         let x = rng.next_u64();
-        let got = prefix_xor(x);
+        let g = prefix_xor(x);
         for i in 0..64usize {
-            let mut want = 0u64;
-            for j in 0..=i {
-                want ^= (x >> j) & 1;
-            }
-            assert_eq!(got >> i & 1, want, "bit {i} of {x:#018x}");
-        }
-    }
-    assert_eq!(prefix_xor(0), 0);
-    assert_eq!(prefix_xor(1), u64::MAX);
-    assert_eq!(prefix_xor(1 << 63), 0x8000_0000_0000_0000);
-}
-
-/// The carry-less-multiply prefix-XOR against the shift chain.
-///
-/// x86_64 only, for the same reason as the classification above: PCLMULQDQ is
-/// the instruction this test compares against a chain of shifts, and the
-/// scalar chain is the only implementation on a target without it.
-#[cfg(target_arch = "x86_64")]
-#[test]
-fn clmul_prefix_xor_agrees_with_the_shift_chain() {
-    if !has_avx2_pclmulqdq() {
-        return;
-    }
-    let mut rng = Rng::new(0xC1E5_5EED_0000_0001);
-    for _ in 0..5000 {
-        let x = rng.next_u64();
-        // SAFETY: `has_avx2_pclmulqdq` was just checked, which is this
-        // function's precondition.
-        let clmul = unsafe { avx2::prefix_xor_clmul(x) };
-        assert_eq!(clmul, prefix_xor(x), "{x:#018x}");
-    }
-    for x in [
-        0,
-        1,
-        u64::MAX,
-        1 << 63,
-        0x5555_5555_5555_5555,
-        0xAAAA_AAAA_AAAA_AAAA,
-    ] {
-        // SAFETY: as above.
-        assert_eq!(unsafe { avx2::prefix_xor_clmul(x) }, prefix_xor(x));
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Hand-written cases
-// ---------------------------------------------------------------------------
-
-#[test]
-fn trivial_documents() {
-    let cases: &[&[u8]] = &[
-        b"",
-        b"null",
-        b"{}",
-        b"[]",
-        b"1",
-        b"  \t\r\n ",
-        b"{\"a\":1}",
-        b"{\"a\":[1,2,3],\"b\":{\"c\":null}}",
-        b"[[[[[[]]]]]]",
-        b"\"\"",
-        b"\"\"\"\"",
-        b"\"a\"\"b\"",
-        b"[1,2,3]",
-        b"-1.5e+10",
-        b"{\"k\":\"v\"}",
-        b"\"\\\"",
-        b"\"\\\\\"",
-        b"\"a\\\\\"",
-        b"\"a\\\"",
-    ];
-    for case in cases {
-        assert_agree(case);
-    }
-}
-
-#[test]
-fn the_predicate_on_a_small_document_is_what_it_looks_like() {
-    // {"a":"b"} -- the structural bytes are the two braces, the colon and the
-    // four quotes; `a` and `b` are content.
-    let input = br#"{"a":"b"}"#;
-    let want = [0usize, 1, 3, 4, 5, 7, 8];
-    let got = scan_scalar(input);
-    assert_eq!(got.structural_positions().collect::<Vec<_>>(), want);
-    assert_eq!(got.quote_positions().collect::<Vec<_>>(), [1, 3, 5, 7]);
-    assert_eq!(got.structural.count_ones(), want.len());
-    assert!(!got.end_in_string);
-    assert_eq!(scan(input), got);
-    assert_eq!(scan_swar(input), got);
-    // On x86_64 this holds the vector path to the same answer as well; on a
-    // target without AVX2 there is no fourth implementation to compare.
-    // The question is the *feature*, not the architecture: an x86_64 that
-    // cannot run the vector path has no answer to compare, and asking it
-    // for one failed on a CPU without AVX2 -- the two tests above ask
-    // `has_avx2_pclmulqdq()` first, and this one did not.
-    #[cfg(target_arch = "x86_64")]
-    assert_eq!(avx2_scan(input), has_avx2_pclmulqdq().then(|| got.clone()));
-}
-
-#[test]
-fn escaped_quote_outside_a_string_is_not_a_delimiter() {
-    // `\"` is a backslash then a quote, but not the start of a string: the
-    // quote is escaped, so it opens nothing and closes nothing, and the
-    // scanner must not report it. This is the one case where "structural =
-    // plane AND NOT in_string" would be wrong if the plane carried quotes --
-    // the escaped quote is a quote byte that is not inside a string, and it
-    // is still not a structural position.
-    for input in [
-        &b"\\\" "[..],  // \ " space
-        &b"\\\"\""[..], // \ " "
-        &b"\\\"{}"[..], // \ " { }
-        &b"{}\\\""[..], // { } \ " "
-    ] {
-        assert_agree(input);
-    }
-    let cases: &[(&[u8], &[usize], &[usize])] = &[
-        // (`\`, `"`, ` `): the quote opens nothing, the space is structural.
-        (&b"\\\" "[..], &[2], &[]),
-        // (`\`, `"`, `"`): the first quote is escaped, the second opens a
-        // string, so the only delimiter is the last byte.
-        (&b"\\\"\""[..], &[2], &[2]),
-        // (`\`, `"`, `{`, `}`): the braces are outside a string.
-        (&b"\\\"{}"[..], &[2, 3], &[]),
-        // (`{`, `}`, `\`, `"`): the quote is escaped, so the braces are all
-        // that is structural and nothing is a delimiter.
-        (&b"{}\\\""[..], &[0, 1], &[]),
-    ];
-    for (input, structural, quote) in cases {
-        let got = scan_scalar(input);
-        assert_eq!(
-            got.structural_positions().collect::<Vec<_>>(),
-            structural.to_vec(),
-            "structural of {:?}",
-            sketch(input),
-        );
-        assert_eq!(
-            got.quote_positions().collect::<Vec<_>>(),
-            quote.to_vec(),
-            "quotes of {:?}",
-            sketch(input),
-        );
-    }
-    // Two backslashes, then a quote: the quote is NOT escaped and does open a
-    // string.
-    let input = &b"\\\\\""[..];
-    assert_agree(input);
-    let got = scan_scalar(input);
-    assert_eq!(got.quote_positions().collect::<Vec<_>>(), [2]);
-    assert!(got.end_in_string);
-}
-
-#[test]
-fn backslash_run_parity_at_every_length() {
-    for run in 0..=17usize {
-        let mut input = vec![b'"'];
-        input.extend(core::iter::repeat_n(b'\\', run));
-        input.push(b'"');
-        input.push(b',');
-        input.push(b'}');
-        assert_agree(&input);
-        let got = scan_scalar(&input);
-        // An even run leaves the quote unescaped (it closes the string opened
-        // at 0); an odd run makes it content and the string stays open.
-        let expect_end = run % 2 == 1;
-        assert_eq!(got.end_in_string, expect_end, "run of {run}");
-        assert_eq!(
-            got.quote.count_ones(),
-            1 + usize::from(run % 2 == 0),
-            "run of {run}"
-        );
-    }
-}
-
-#[test]
-fn runs_of_backslashes_alone() {
-    for run in 0..=17usize {
-        let input: Vec<u8> = core::iter::repeat_n(b'\\', run).collect();
-        assert_agree(&input);
-        assert!(scan_scalar(&input).structural.is_empty());
-    }
-    // An odd run of backslashes swallows the quote that follows; an even one
-    // does not. With nothing before them the same parity rule applies.
-    for run in 0..=17usize {
-        let mut input: Vec<u8> = core::iter::repeat_n(b'\\', run).collect();
-        input.push(b'"');
-        assert_agree(&input);
-        assert_eq!(
-            scan_scalar(&input).quote.count_ones(),
-            usize::from(run % 2 == 0),
-            "run of {run}",
-        );
-    }
-}
-
-#[test]
-fn unterminated_strings() {
-    // Documents that stop in the middle of a string. Written as byte strings
-    // so the truncation point is the end of the literal: `{"a":"\""` -- which
-    // *is* terminated, and which two of the earlier drafts of this list got
-    // wrong -- is hard to read that way, because where the string ends and
-    // the document stops is not visible without counting quotes.
-    let cases: &[&[u8]] = &[
-        b"\"",
-        b"{\"a",
-        b"{\"a\":\"bc",
-        b"{\"a\":\"bc\\",
-        b"[\"x",
-        b"\"\\",
-        b"{\"a\":1,\"b",
-        b"\"a\\\"b",
-        // An escaped quote that is the last byte: the string is still open.
-        b"\"\\\"",
-    ];
-    for input in cases {
-        assert_agree(input);
-        assert!(scan_scalar(input).end_in_string, "{}", sketch(input));
-    }
-    // Documents that stop outside one, including a bare backslash -- whose
-    // run is still open at the end but which never opened a string, so the
-    // two pieces of carried state disagree and the output has to report
-    // only the one that is exposed.
-    for input in [
-        &b"{"[..],
-        &b"\\"[..],
-        &b"\\\\\\[\\\\"[..],
-        &b""[..],
-        &b"{}"[..],
-        &b"{\"a\":1,\"b\":"[..],
-    ] {
-        assert_agree(input);
-        assert!(!scan_scalar(input).end_in_string, "{}", sketch(input));
-    }
-    // And a document that closes everything it opened.
-    let input = br#"{"a":"b"}"#;
-    assert_agree(input);
-    assert!(!scan_scalar(input).end_in_string);
-}
-
-#[test]
-fn multi_byte_utf8_inside_strings() {
-    // "héllo€😀" -- 2-byte, 3-byte and 4-byte sequences, none of which may
-    // ever be structural.
-    let input = "{\"k\":\"héllo€😀\",\"é\":1}".as_bytes();
-    assert_agree(input);
-    let got = scan_scalar(input);
-    for (i, &b) in input.iter().enumerate() {
-        if b >= 0x80 {
-            assert!(
-                !got.structural.contains(i),
-                "byte {i} ({b:#04x}) is structural"
+            assert_eq!(
+                (g >> i) & 1,
+                (x & u64::MAX >> (63 - i)).count_ones() as u64 & 1
             );
         }
     }
-    // Raw (unquoted) UTF-8 outside strings is content too: `€` is 0xE2 0x82
-    // 0xAC, and not one of those bytes is in a row any rectangle names.
-    let input = "{€:1}".as_bytes();
-    assert_agree(input);
     assert_eq!(
-        scan_scalar(input)
-            .structural_positions()
-            .collect::<Vec<_>>(),
-        [0, 4, 6]
+        (prefix_xor(0), prefix_xor(1), prefix_xor(1 << 63)),
+        (0, u64::MAX, 0x8000_0000_0000_0000)
     );
-    // Every byte value 0x80..=0xFF on its own, and in a string.
+}
+#[test]
+fn core_documents_escapes_and_utf8() {
+    let sc = |b: &[u8]| {
+        assert_agree(b);
+        scan_scalar(b)
+    };
+    let sp = |g: &StructuralIndex| g.structural_positions().collect::<Vec<_>>();
+    let qp = |g: &StructuralIndex| g.quote_positions().collect::<Vec<_>>();
+    #[rustfmt::skip]
+    const CASES: &[&[u8]] = &[
+        b"", b"null", b"{}", b"[]", b"1", b"  \t\r\n ", b"{\"a\":1}",
+        b"{\"a\":[1,2,3],\"b\":{\"c\":null}}", b"[[[[[[]]]]]]", b"\"\"", b"\"\"\"\"",
+        b"\"a\"\"b\"", b"[1,2,3]", b"-1.5e+10", b"{\"k\":\"v\"}", b"\"\\\"",
+        b"\"\\\\\"", b"\"a\\\\\"", b"\"a\\\"", b"{\"\":\"\"}", br#"{"": "v", "": [""  ,  ""]}"#,
+    ];
+    for case in CASES {
+        assert_agree(case);
+    }
+    let small = scan_scalar(br#"{"a":"b"}"#);
+    assert_eq!(
+        (sp(&small), qp(&small), small.end_in_string),
+        (vec![0, 1, 3, 4, 5, 7, 8], vec![1, 3, 5, 7], false)
+    );
+    assert_eq!(
+        (scan(br#"{"a":"b"}"#), scan_swar(br#"{"a":"b"}"#)),
+        (small.clone(), small)
+    );
+    for (input, st, q) in [
+        (&b"\\\" "[..], &[2][..], &[][..]),
+        (b"\\\"\"", &[2], &[2]),
+        (b"\\\"{}", &[2, 3], &[]),
+        (b"{}\\\"", &[0, 1], &[]),
+    ] {
+        let got = sc(input);
+        assert_eq!((sp(&got).as_slice(), qp(&got).as_slice()), (st, q));
+    }
+    let bs = sc(b"\\\\\"");
+    assert_eq!((qp(&bs), bs.end_in_string), (vec![2], true));
+    for run in 0..=17usize {
+        let mut inp = vec![b'"'];
+        inp.extend(core::iter::repeat_n(b'\\', run));
+        inp.extend_from_slice(b"\",}");
+        let got = sc(&inp);
+        assert_eq!(
+            (got.end_in_string, got.quote.count_ones()),
+            (run % 2 == 1, 1 + usize::from(run % 2 == 0))
+        );
+        let mut bare: Vec<u8> = core::iter::repeat_n(b'\\', run).collect();
+        assert!(sc(&bare).structural.is_empty());
+        bare.push(b'"');
+        assert_eq!(sc(&bare).quote.count_ones(), usize::from(run % 2 == 0));
+    }
+    #[rustfmt::skip]
+    const IN_STR: &[&[u8]] = &[b"\"", b"{\"a", b"{\"a\":\"bc", b"{\"a\":\"bc\\", b"[\"x", b"\"\\", b"{\"a\":1,\"b", b"\"a\\\"b", b"\"\\\""];
+    for inp in IN_STR {
+        assert!(sc(inp).end_in_string);
+    }
+    #[rustfmt::skip]
+    const OUT_STR: &[&[u8]] = &[b"{", b"\\", b"\\\\\\[\\\\", b"", b"{}", b"{\"a\":1,\"b\":", br#"{"a":"b"}"#];
+    for inp in OUT_STR {
+        assert!(!sc(inp).end_in_string);
+    }
+    let u = "{\"k\":\"héllo€😀\",\"é\":1}".as_bytes();
+    let ug = sc(u);
+    assert!(
+        u.iter()
+            .enumerate()
+            .all(|(i, &b)| b < 0x80 || !ug.structural.contains(i))
+    );
+    assert_eq!(sp(&sc("{€:1}".as_bytes())), [0, 4, 6]);
     for b in 0x80..=0xFFu8 {
         assert_agree(&[b]);
         assert_agree(&[b'"', b, b'"']);
         assert_agree(&[b'"', b'\\', b, b'"']);
     }
-}
-
-#[test]
-fn braces_inside_strings_are_content() {
-    // {"key":"{[}][]:,\"a\""} -- the outer punctuation is structural and
-    // everything between the first pair of delimiters -- brackets, colons and
-    // commas included -- is content. The `\"` and the `\\"` in the middle do
-    // not close anything, so the string runs on to the quote at 21 and the
-    // `}` at 22 is outside it again.
-    let input = br#"{"key":"{[}][]:,\"a\""}"#.to_vec();
-    assert_agree(&input);
-    let got = scan_scalar(&input);
-    let open = got.quote_positions().collect::<Vec<_>>();
+    let br = sc(br#"{"key":"{[}][]:,\"a\""}"#);
     assert_eq!(
-        open,
-        [1, 5, 7, 21],
-        "four delimiters; the fifth quote is escaped"
+        (
+            br.quote_positions().collect::<Vec<_>>(),
+            br.structural_positions().collect::<Vec<_>>()
+        ),
+        (vec![1, 5, 7, 21], vec![0, 1, 5, 6, 7, 21, 22])
     );
-    assert_eq!(
-        got.structural_positions().collect::<Vec<_>>(),
-        [0, 1, 5, 6, 7, 21, 22],
-        "only the outer punctuation and the delimiters",
-    );
-    for i in 8..21 {
-        assert!(!got.structural.contains(i), "byte {i} inside the string");
-    }
-}
-
-#[test]
-fn empty_strings_and_runs_of_quotes() {
     for n in 0..=9usize {
-        let input: Vec<u8> = core::iter::repeat_n(b'"', n).collect();
-        assert_agree(&input);
-        let got = scan_scalar(&input);
-        // Every quote is a delimiter: they alternate open, close, open, ...
-        assert_eq!(got.quote.count_ones(), n);
-        assert_eq!(got.end_in_string, n % 2 == 1);
+        let g = sc(&vec![b'"'; n]);
+        assert_eq!((g.quote.count_ones(), g.end_in_string), (n, n % 2 == 1));
     }
-    assert_agree(br#"{"":""}"#);
-    assert_agree(br#"{"": "v", "": [""  ,  ""]}"#);
 }
-
-#[test]
-fn a_long_string_spanning_many_blocks() {
-    let mut input = Vec::new();
-    input.extend_from_slice(b"{\"key\":\"");
-    let body: Vec<u8> = core::iter::repeat_n(b'x', 5000).collect();
-    input.extend_from_slice(&body);
-    input.extend_from_slice(b"\",\"k2\":[1,2,{\"a\":\"b\"}]}");
-    assert_agree(&input);
-
-    let got = scan_scalar(&input);
-    assert!(!got.end_in_string);
-    // Nothing inside the 5000-byte body is structural, and the two quotes
-    // that bracket it are the only structural bytes in that stretch.
-    for i in 8..5008 {
-        assert!(!got.structural.contains(i), "body byte {i}");
-    }
-    assert!(got.structural.contains(7));
-    assert!(got.structural.contains(5008));
-
-    // A body that is nothing but escaped quotes, long enough that the escape
-    // parity and the string state have to survive every block boundary.
-    let mut input = Vec::new();
-    input.extend_from_slice(b"[");
-    for _ in 0..600 {
-        input.extend_from_slice(b"\\\"");
-    }
-    input.extend_from_slice(b"]");
-    assert_agree(&input);
-    assert!(!scan_scalar(&input).end_in_string);
-    assert_eq!(
-        scan_scalar(&input)
-            .structural_positions()
-            .collect::<Vec<_>>(),
-        [0, 1201]
-    );
-}
-
-// ---------------------------------------------------------------------------
-// Boundary sweeps
-// ---------------------------------------------------------------------------
-
-/// The bytes that carry meaning, plus the ones that share a nibble with them.
 const INTERESTING: &[u8] = &[
     b'"', b'\\', b'{', b'}', b'[', b']', b':', b',', b' ', b'\t', b'\n', b'\r', 0x21, 0x2A, 0x23,
     0x7E, 0x80, 0xC3, 0xA9, 0xFF, 0x00, 0x1F, 0x30, 0x40,
 ];
-
 #[test]
-fn structural_bytes_at_every_offset_across_block_boundaries() {
-    // 192 bytes: three whole blocks, so offsets 63/64, 127/128 and 191 all
-    // land on or beside a boundary, and 15/16 and 31/32 land on the internal
-    // halves the AVX2 path folds together.
-    for offset in 0..192usize {
-        for &b in INTERESTING {
-            // Outside a string.
-            let mut input = vec![b'x'; 192];
-            input[offset] = b;
-            assert_agree(&input);
-
-            // Inside a string that is opened at 0 and never closed.
-            let mut input = vec![b'x'; 192];
-            input[0] = b'"';
-            if offset == 0 {
-                input[0] = b;
-            } else {
-                input[offset] = b;
-            }
-            assert_agree(&input);
-
-            // Immediately after a closing quote, so the state entering offset
-            // is known-inside and the byte under test is a candidate
-            // delimiter.
-            let mut input = vec![b'x'; 192];
-            if offset >= 1 {
-                input[offset - 1] = b'"';
-                input[0] = b'"';
-            }
-            input[offset] = b;
-            assert_agree(&input);
-        }
-    }
-}
-
-#[test]
-fn backslash_runs_at_every_offset_across_block_boundaries() {
-    for offset in 0..192usize {
-        for run in 0..=5usize {
-            if offset + run >= 190 {
-                continue;
-            }
-            let mut input = vec![b'x'; 192];
-            for slot in input.iter_mut().skip(offset).take(run) {
-                *slot = b'\\';
-            }
-            input[offset + run] = b'"';
-            assert_agree(&input);
-
-            // The same run inside a string, where the escaped quote is
-            // content rather than a stray delimiter.
-            let mut input = vec![b'x'; 192];
-            input[0] = b'"';
-            for slot in input.iter_mut().skip(offset).take(run) {
-                *slot = b'\\';
-            }
-            if offset + run == 0 {
-                continue;
-            }
-            input[offset + run] = b'"';
-            input[191] = b'"';
-            assert_agree(&input);
-        }
-    }
-}
-
-#[test]
-fn quote_pairs_at_every_offset_across_block_boundaries() {
-    for offset in 0..190usize {
-        let mut input = vec![b'x'; 192];
-        input[offset] = b'"';
-        input[offset + 1] = b'"';
-        assert_agree(&input);
-
-        // An odd number of backslashes in front makes the pair inert.
-        let mut input = vec![b'x'; 192];
-        for slot in input.iter_mut().skip(offset.saturating_sub(3)).take(3) {
-            *slot = b'\\';
-        }
-        input[offset] = b'"';
-        assert_agree(&input);
-    }
-}
-
-#[test]
-fn lengths_around_the_block_size() {
-    for len in [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 191, 192, 193] {
-        for pattern in [
-            &b"{"[..],
-            &b"\""[..],
-            &b"\\"[..],
-            &b"\"a\\\\\""[..],
-            &b"{\"a\":\"b\\\"c\"}"[..],
-        ] {
-            let input: Vec<u8> = core::iter::repeat_n(pattern, len.div_ceil(pattern.len()) + 1)
-                .flatten()
-                .copied()
-                .take(len)
-                .collect();
-            assert_agree(&input);
-            let got = scan_scalar(&input);
-            assert_eq!(got.len, len);
-            assert_eq!(got.structural.len(), len);
-            assert_eq!(got.quote.len(), len);
-            // Bits past the end are never set.
-            for i in len..len + 64 {
-                assert!(!got.structural.contains(i));
-                assert!(!got.quote.contains(i));
-            }
-            assert!(got.structural.words().len() >= len.div_ceil(64));
-        }
-    }
-}
-
-#[test]
-fn a_utf8_sequence_split_across_a_block_boundary() {
-    let mut input = vec![b'"'; 61];
-    input.extend_from_slice("é€".as_bytes());
-    input.push(b'"');
-    input.push(b',');
-    input.push(b'}');
-    assert_agree(&input);
-    // The two multi-byte sequences straddle bytes 63/64; nothing about them
-    // may be structural.
-    let got = scan_scalar(&input);
-    for i in 61..66 {
-        assert!(!got.structural.contains(i), "byte {i}");
-    }
-    assert_eq!(
-        got.quote_positions().collect::<Vec<_>>(),
-        (0..=60).chain(core::iter::once(66)).collect::<Vec<_>>(),
+fn boundaries_utf8_split_and_long_strings() {
+    let mut long = Vec::from(&b"{\"key\":\""[..]);
+    long.resize(long.len() + 5000, b'x');
+    long.extend_from_slice(b"\",\"k2\":[1,2,{\"a\":\"b\"}]}");
+    assert_agree(&long);
+    let gl = scan_scalar(&long);
+    assert!(
+        !gl.end_in_string
+            && (8..5008).all(|i| !gl.structural.contains(i))
+            && gl.structural.contains(7)
+            && gl.structural.contains(5008)
     );
-    assert!(!got.end_in_string);
+    let mut esc = Vec::from(&b"["[..]);
+    for _ in 0..600 {
+        esc.extend_from_slice(b"\\\"");
+    }
+    esc.push(b']');
+    assert_agree(&esc);
+    let eg = scan_scalar(&esc);
+    assert!(!eg.end_in_string && eg.structural_positions().collect::<Vec<_>>() == [0, 1201]);
+    let mut input = vec![b'x'; 192];
+    for off in 0..192usize {
+        for &b in INTERESTING {
+            for mode in 0..3 {
+                input.fill(b'x');
+                if mode == 1 {
+                    input[0] = b'"';
+                } else if mode == 2 && off >= 1 {
+                    input[0] = b'"';
+                    input[off - 1] = b'"';
+                }
+                input[off] = b;
+                assert_agree(&input);
+            }
+        }
+        for run in 0..=5usize {
+            if off + run >= 190 {
+                continue;
+            }
+            let mut b1 = vec![b'x'; 192];
+            b1[off..off + run].fill(b'\\');
+            b1[off + run] = b'"';
+            assert_agree(&b1);
+            if off + run > 0 {
+                b1[0] = b'"';
+                b1[191] = b'"';
+                assert_agree(&b1);
+            }
+        }
+        if off < 190 {
+            let (mut qp, mut e2) = (vec![b'x'; 192], vec![b'x'; 192]);
+            qp[off] = b'"';
+            qp[off + 1] = b'"';
+            assert_agree(&qp);
+            e2[off.saturating_sub(3)..off.saturating_sub(3) + 3].fill(b'\\');
+            e2[off] = b'"';
+            assert_agree(&e2);
+        }
+    }
+    for len in [0usize, 1, 2, 63, 64, 65, 127, 128, 129, 191, 192, 193] {
+        for pat in [&b"{"[..], b"\"", b"\\", b"\"a\\\\\"", b"{\"a\":\"b\\\"c\"}"] {
+            let inp: Vec<u8> = pat.iter().copied().cycle().take(len).collect();
+            assert_agree(&inp);
+            let got = scan_scalar(&inp);
+            assert_eq!(
+                (got.len, got.structural.len(), got.quote.len()),
+                (len, len, len)
+            );
+            assert!(
+                (len..len + 64).all(|i| !got.structural.contains(i) && !got.quote.contains(i))
+                    && got.structural.words().len() >= len.div_ceil(64)
+            );
+        }
+    }
+    let mut sp = vec![b'"'; 61];
+    sp.extend_from_slice("é€".as_bytes());
+    sp.extend_from_slice(b"\",}");
+    assert_agree(&sp);
+    let sg = scan_scalar(&sp);
+    assert!((61..66).all(|i| !sg.structural.contains(i)) && !sg.end_in_string);
+    assert_eq!(
+        sg.quote_positions().collect::<Vec<_>>(),
+        (0..=60).chain([66]).collect::<Vec<_>>()
+    );
 }
-
-// ---------------------------------------------------------------------------
-// The whole byte range, and random input
-// ---------------------------------------------------------------------------
-
 #[test]
-fn every_byte_value_in_itself_and_in_context() {
+fn byte_sweep_and_randomized_oracle_checks() {
     assert_agree(&(0..=255u8).collect::<Vec<u8>>());
     for b in 0..=255u8 {
-        assert_agree(&[b]);
-        assert_agree(&[b, b]);
-        assert_agree(&[b'"', b, b'"']);
-        assert_agree(&[b'"', b'\\', b, b'"']);
-        assert_agree(&[b'"', b'\\', b'\\', b, b'"']);
-        assert_agree(&[b'{', b, b':', b, b',', b, b'}']);
-        assert_agree(&[b'"', b'\\', b'\\', b'\\', b, b'"', b'"']);
+        for ctx in [
+            vec![b],
+            vec![b, b],
+            vec![b'"', b, b'"'],
+            vec![b'"', b'\\', b, b'"'],
+            vec![b'"', b'\\', b'\\', b, b'"'],
+            vec![b'{', b, b':', b, b',', b, b'}'],
+            vec![b'"', b'\\', b'\\', b'\\', b, b'"', b'"'],
+        ] {
+            assert_agree(&ctx);
+        }
     }
-}
-
-#[test]
-fn random_bytes_of_every_length() {
-    let mut rng = Rng::new(0x0A11_CE0F_1CE5_EED0);
+    let rand_vec = |r: &mut Rng, len: usize| (0..len).map(|_| r.byte()).collect::<Vec<_>>();
+    let mut r1 = Rng::new(0x0A11_CE0F_1CE5_EED0);
     for len in 0..200usize {
-        let input: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
-        assert_agree(&input);
+        assert_agree(&rand_vec(&mut r1, len));
     }
-    // Longer than one block, so the carry is exercised repeatedly.
     for _ in 0..300 {
-        let len = 200 + rng.below(2000);
-        let input: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
-        assert_agree(&input);
+        let l = 200 + r1.below(2000);
+        assert_agree(&rand_vec(&mut r1, l));
     }
-}
-
-#[test]
-fn random_input_from_the_meaningful_alphabet() {
-    let mut rng = Rng::new(0x00B0_A75E_ED5E_ED02);
+    let mut r2 = Rng::new(0x00B0_A75E_ED5E_ED02);
     for _ in 0..3000 {
-        let len = rng.below(200);
-        let input: Vec<u8> = (0..len)
-            .map(|_| INTERESTING[rng.below(INTERESTING.len())])
-            .collect();
-        assert_agree(&input);
-    }
-}
-
-#[test]
-fn random_json_soup() {
-    // Tokens chosen so that escapes, quotes and punctuation are adjacent far
-    // more often than a grammar would ever put them -- which is exactly the
-    // distribution that makes the escape parity observable.
-    const TOKENS: &[&str] = &[
-        "{",
-        "}",
-        "[",
-        "]",
-        ",",
-        ":",
-        " ",
-        "\t",
-        "\n",
-        "\r",
-        "\"",
-        "\\",
-        "\\\"",
-        "\\\\",
-        "a",
-        "1",
-        "true",
-        "null",
-        "é",
-        "€",
-        "😀",
-        "\"a\\\"b\"",
-        "\"\\\\\\\\\"",
-        "0.5e-1",
-    ];
-    let mut rng = Rng::new(0xC0FF_EE5E_ED5E_ED03);
-    for _ in 0..3000 {
-        let mut input = Vec::new();
-        for _ in 0..rng.below(40) {
-            input.extend_from_slice(TOKENS[rng.below(TOKENS.len())].as_bytes());
-        }
-        assert_agree(&input);
-    }
-}
-
-#[test]
-fn random_escape_heavy_input() {
-    // Every run length, at every offset, in a random string body.
-    let mut rng = Rng::new(0x00D0_0D5E_ED5E_ED04);
-    for _ in 0..2000 {
-        let mut input = vec![b'"'];
-        while input.len() < 300 {
-            match rng.below(4) {
-                0 => {
-                    let run = 1 + rng.below(6);
-                    input.extend(core::iter::repeat_n(b'\\', run));
-                }
-                1 => input.push(b'"'),
-                2 => input.push(rng.byte()),
-                _ => input.extend_from_slice("é€😀".as_bytes()),
-            }
-        }
-        assert_agree(&input);
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Dispatch and the output type
-// ---------------------------------------------------------------------------
-
-#[test]
-fn dispatch_is_the_vector_path_when_the_cpu_has_it() {
-    let input = br#"{"a":[1,2,{"b":"c\\"}],"d":{}}"#;
-    if let Some(avx2) = avx2_scan(input) {
-        assert_eq!(scan(input), avx2, "scan() did not take the vector path");
-    }
-    // And when it does not, it is still right.
-    assert_eq!(scan(input), oracle(input));
-}
-
-#[test]
-fn bitset_basics() {
-    let empty = BitSet::with_len(0);
-    assert!(empty.is_empty());
-    assert_eq!(empty.len(), 0);
-    assert_eq!(empty.count_ones(), 0);
-    assert!(!empty.contains(0));
-    assert_eq!(empty.words().len(), 0);
-
-    let mut set = BitSet::with_len(200);
-    for i in [0usize, 1, 63, 64, 65, 127, 128, 199] {
-        set.set(i);
-    }
-    assert!(!set.is_empty());
-    assert_eq!(set.len(), 200);
-    assert_eq!(set.words().len(), 4);
-    assert_eq!(set.count_ones(), 8);
-    assert_eq!(
-        set.iter_set().collect::<Vec<_>>(),
-        [0, 1, 63, 64, 65, 127, 128, 199],
-    );
-    for i in 0..200usize {
-        assert_eq!(
-            set.contains(i),
-            [0, 1, 63, 64, 65, 127, 128, 199].contains(&i)
+        let l = r2.below(200);
+        assert_agree(
+            &(0..l)
+                .map(|_| INTERESTING[r2.below(INTERESTING.len())])
+                .collect::<Vec<_>>(),
         );
     }
-    assert!(!set.contains(200));
-    assert!(!set.contains(usize::MAX));
-}
-
-#[test]
-fn an_empty_input_produces_empty_output() {
-    for got in [scan_scalar(b""), scan_swar(b""), scan(b"")] {
-        assert_eq!(got.len, 0);
-        assert!(got.structural.is_empty());
-        assert!(got.quote.is_empty());
-        assert!(!got.end_in_string);
-        assert_eq!(got.structural_positions().count(), 0);
+    #[rustfmt::skip]
+    const TOKENS: &[&str] = &["{", "}", "[", "]", ",", ":", " ", "\t", "\n", "\r", "\"", "\\", "\\\"", "\\\\", "a", "1", "true", "null", "é", "€", "😀", "\"a\\\"b\"", "\"\\\\\\\\\"", "0.5e-1"];
+    let mut r3 = Rng::new(0xC0FF_EE5E_ED5E_ED03);
+    for _ in 0..3000 {
+        let mut inp = Vec::new();
+        for _ in 0..r3.below(40) {
+            inp.extend_from_slice(TOKENS[r3.below(TOKENS.len())].as_bytes());
+        }
+        assert_agree(&inp);
+    }
+    let mut r4 = Rng::new(0x00D0_0D5E_ED5E_ED04);
+    for _ in 0..2000 {
+        let mut inp = vec![b'"'];
+        while inp.len() < 300 {
+            match r4.below(4) {
+                0 => inp.extend(core::iter::repeat_n(b'\\', 1 + r4.below(6))),
+                1 => inp.push(b'"'),
+                2 => inp.push(r4.byte()),
+                _ => inp.extend_from_slice("é€😀".as_bytes()),
+            }
+        }
+        assert_agree(&inp);
     }
 }
-
 #[test]
-fn the_scan_agrees_with_itself_across_repetition() {
-    // Cheap, but it catches a `Builder` that leaks state between calls --
-    // e.g. a `static` carry, or a `words` buffer that is not re-zeroed.
-    let input = br#"{"a":"b\\c"}"#;
+fn bitset_empty_repetition_and_compact_helpers() {
+    let e = BitSet::with_len(0);
+    assert!(e.is_empty() && e.count_ones() == 0 && !e.contains(0) && e.words().is_empty());
+    assert_eq!(e.len(), 0);
+    let (mut s, exp) = (
+        BitSet::with_len(200),
+        [0usize, 1, 63, 64, 65, 127, 128, 199],
+    );
+    for i in exp {
+        s.set(i);
+    }
+    assert!(!s.is_empty() && s.len() == 200 && s.words().len() == 4 && s.count_ones() == 8);
+    assert_eq!(s.iter_set().collect::<Vec<_>>(), exp);
+    for i in 0..200 {
+        assert_eq!(s.contains(i), exp.contains(&i));
+    }
+    assert!(!s.contains(200) && !s.contains(usize::MAX));
+    for g in [scan_scalar(b""), scan_swar(b""), scan(b"")] {
+        assert!(g.len == 0 && g.structural.is_empty() && g.quote.is_empty() && !g.end_in_string);
+        assert_eq!(g.structural_positions().count(), 0);
+    }
+    let (input, long) = (br#"{"a":"b\\c"}"#, vec![b'"'; 300]);
     let first = scan(input);
     for _ in 0..100 {
-        assert_eq!(scan(input), first);
-        assert_eq!(scan_scalar(input), first);
+        assert_eq!(
+            (scan(input), scan_scalar(input)),
+            (first.clone(), first.clone())
+        );
     }
-    // A longer input after a short one, and the reverse.
-    let long = vec![b'"'; 300];
-    let _ = scan(&long);
-    assert_eq!(scan(input), first);
-    let _ = scan(input);
-    assert_eq!(scan(&long), scan_scalar(&long));
+    assert_eq!((scan(input), scan(&long)), (first, scan_scalar(&long)));
+    let mut raw =
+        br#"{"a":"plain","b":"with\\escape","c":"ctrl\x01","d":{"nested":[1,2,3]},"e":42}"#
+            .to_vec();
+    let p_ctrl = raw.windows(4).position(|w| w == b"\\x01").unwrap();
+    raw[p_ctrl] = 0x01;
+    let mut idx = CompactIndex::new();
+    scan_compact_into(&raw, &mut idx);
+    let (oa, es) = (
+        raw.windows(3).position(|w| w == br#""a""#).unwrap(),
+        raw.windows(4).position(|w| w == b"with").unwrap(),
+    );
+    assert_eq!(idx.next_quote_after(oa), Some(oa + 2));
+    assert!(!idx.span_has_backslash(oa + 1, oa + 2) && idx.span_has_backslash(es, es + 12));
+    assert!(
+        idx.has_ctrl_error
+            && !idx.has_non_ascii
+            && idx.span_first_ctrl(p_ctrl - 2, p_ctrl + 2) == Some(p_ctrl)
+    );
+    let db = raw.windows(9).position(|w| w == br#"{"nested""#).unwrap();
+    let ti = idx.tokens.iter().position(|&t| t as usize == db).unwrap();
+    let (close_pos, next_tok) = idx.skip_container_span(ti).expect("closes");
+    assert_eq!(
+        (raw[close_pos], raw[idx.tokens[next_tok] as usize]),
+        (b'}', b',')
+    );
 }
-
-/// Throughput of the three paths, in MB/s. Not an assertion -- it is here so
-/// that the numbers this module is judged on can be reproduced instead of
-/// quoted, and `#[ignore]`d so that a test run is not a benchmark run.
-///
-/// ```text
-/// cargo test --release --lib json_scan --features std \
-///     -- --ignored --nocapture --test-threads=1
-/// ```
+fn sample_json_and_ctrl() -> (Vec<u8>, Vec<u8>) {
+    let mut sample = Vec::new();
+    for i in 0..8usize {
+        sample.extend_from_slice(format!("{{\"id\":{i},\"text\":\"esc \\\" \\\\\\\\ {i} café\",\"arr\":[1,2,{{\"k\":{i}}},true,null]}},").as_bytes());
+    }
+    let mut with_ctrl = sample.clone();
+    with_ctrl[15] = 0x07;
+    (sample, with_ctrl)
+}
+fn assert_all_scan_modes(slice: &[u8]) {
+    let (mut sc_full, mut light, mut light_only) = (
+        CompactIndex::new(),
+        CompactIndex::new(),
+        CompactIndex::new(),
+    );
+    scan_compact_scalar_into(slice, &mut sc_full);
+    scan_compact_into(slice, &mut light);
+    scan_compact_light_into(slice, &mut light_only);
+    fn lv(c: &CompactIndex) -> (&[u32], &[u64], &[u64], &[u64]) {
+        (
+            &c.tokens,
+            &c.quote_words,
+            &c.string_backslashes,
+            &c.ctrl_words,
+        )
+    }
+    assert_eq!(light, sc_full);
+    assert_eq!(lv(&light_only), lv(&sc_full));
+    assert!(light_only.open_braces.is_empty() && light_only.close_braces.is_empty());
+    let (mut bm_sc, mut bm_disp) = (CompactBitmasks::new(), CompactBitmasks::new());
+    scan_bitmasks_scalar_into(slice, &mut bm_sc);
+    scan_bitmasks_into(slice, &mut bm_disp);
+    assert_eq!(bm_disp, bm_sc);
+    let (mut rebuilt, mut cur) = (Vec::new(), bm_disp.first_token());
+    while let Some(pos) = cur {
+        rebuilt.push(pos as u32);
+        cur = bm_disp.next_token_after(pos);
+    }
+    assert_eq!(rebuilt, sc_full.tokens);
+    fn tm(c: &CompactIndex) -> (&[u32], bool, bool, bool, usize) {
+        (
+            &c.tokens,
+            c.has_backslash,
+            c.has_ctrl_error,
+            c.end_in_string,
+            c.len,
+        )
+    }
+    let check_tok = |tok: &CompactIndex| {
+        assert_eq!(tm(tok), tm(&sc_full));
+        assert_eq!(
+            unsafe { *tok.tokens.as_ptr().add(tok.tokens.len()) },
+            slice.len() as u32
+        );
+    };
+    for scalar in [true, false] {
+        let mut tok = CompactIndex::new();
+        if scalar {
+            scan_tokens_only_scalar_into(slice, &mut tok);
+        } else {
+            scan_tokens_only_into(slice, &mut tok);
+        }
+        check_tok(&tok);
+    }
+    let (mut slim_sc, mut sd) = (SlimBitmasks::new(), SlimBitmasks::new());
+    scan_slim_bitmasks_scalar_into(slice, &mut slim_sc);
+    scan_slim_bitmasks_into(slice, &mut sd);
+    assert_eq!((&sd, sd.blocks.len()), (&slim_sc, bm_sc.tokens_words.len()));
+    for (wi, b) in sd.blocks.iter().enumerate() {
+        assert_eq!(
+            (b.tokens, b.open, b.close),
+            (
+                bm_sc.tokens_words[wi],
+                bm_sc.open_braces[wi],
+                bm_sc.close_braces[wi]
+            )
+        );
+    }
+    assert_eq!(
+        (sd.has_backslash, sd.has_ctrl_error, sd.end_in_string),
+        (
+            bm_sc.has_backslash,
+            bm_sc.has_ctrl_error,
+            bm_sc.end_in_string
+        )
+    );
+    for &p32 in &sc_full.tokens {
+        let p = p32 as usize;
+        if matches!(slice[p], b'{' | b'[') {
+            assert_eq!(sd.matching_close_byte(p), bm_sc.matching_close_byte(p));
+        }
+    }
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    unsafe {
+        let scalar_idx = scan_scalar(slice);
+        macro_rules! check_backend {
+            ($run:ident $(::<$($c:tt),+>)?, $check_st:expr, $check_full:expr) => {{
+                let (mut l, mut b, mut t, mut s) = (CompactIndex::new(), CompactBitmasks::new(), CompactIndex::new(), SlimBitmasks::new());
+                if $check_st {
+                    let mut st = None;
+                    $run $(::<$($c),+>)?(slice, StructuralSink::new(&mut st, slice.len()));
+                    assert_eq!(first_difference(&scalar_idx, st.as_ref().unwrap()), None);
+                }
+                if $check_full {
+                    let mut c = CompactIndex::new();
+                    $run $(::<$($c),+>)?(slice, CompactSink::<true, true>::new(&mut c, slice.len()));
+                    assert_eq!(c, sc_full);
+                }
+                $run $(::<$($c),+>)?(slice, CompactSink::<true, false>::new(&mut l, slice.len()));
+                $run $(::<$($c),+>)?(slice, BitmasksSink::new(&mut b, slice.len()));
+                $run $(::<$($c),+>)?(slice, CompactSink::<false, false>::new(&mut t, slice.len()));
+                $run $(::<$($c),+>)?(slice, SlimSink::new(&mut s, slice.len()));
+                assert_eq!((&l.tokens, l.open_braces.is_empty(), &b, &s), (&sc_full.tokens, true, &bm_sc, &slim_sc));
+                check_tok(&t);
+            }};
+        }
+        if has_avx2_pclmulqdq() {
+            use avx2::scan_sink as avx2_sink;
+            check_backend!(avx2_sink, false, false);
+        }
+        if has_sse42() {
+            use sse42::scan_sink_mode as sse42_mode;
+            check_backend!(sse42_mode::<false, _>, true, true);
+            if crate::detect::pclmulqdq() {
+                check_backend!(sse42_mode::<true, _>, true, true);
+            }
+        }
+    }
+}
+#[test]
+fn scan_modes_agree_across_backends_and_lengths() {
+    #[rustfmt::skip]
+    const LENS: &[usize] = &[0, 1, 2, 15, 16, 17, 31, 32, 63, 64, 65, 127, 128, 129, 191, 192, 193, 255, 256, 257];
+    let (sample, with_ctrl) = sample_json_and_ctrl();
+    for data in [&sample, &with_ctrl] {
+        for &len in LENS {
+            assert_all_scan_modes(&data[..len]);
+        }
+        assert_all_scan_modes(data);
+    }
+}
 #[cfg(feature = "std")]
 #[test]
 #[ignore = "a measurement, not a check"]
 fn throughput_probe() {
-    /// How long to spend on each path.
-    const SECONDS: f64 = 0.5;
     const CAP: usize = 4 << 20;
-
-    // A document with the shape real JSON has: mostly string content, one
-    // structural byte every eight or so.
-    let mut input = Vec::with_capacity(CAP);
-    let mut rng = Rng::new(0x007E_375E_ED5E_ED05);
+    let (mut input, mut rng) = (Vec::with_capacity(CAP), Rng::new(0x007E_375E_ED5E_ED05));
     while input.len() < CAP - 64 {
-        match rng.below(8) {
-            0 => input.push(b'{'),
-            1 => input.push(b'"'),
-            2 => input.extend_from_slice(b"key"),
-            3 => input.push(b':'),
-            4 => input.push(b','),
-            _ => input.extend_from_slice(b"value"),
-        }
+        input.extend_from_slice(
+            [&b"{"[..], b"\"", b"key", b":", b","]
+                .get(rng.below(8))
+                .copied()
+                .unwrap_or(b"value"),
+        );
     }
     let mb = input.len() as f64 / (1024.0 * 1024.0);
-
     let measure = |name: &str, f: &dyn Fn(&[u8]) -> usize| {
-        let mut rounds = 0u64;
-        let mut sink = 0usize;
-        let start = std::time::Instant::now();
-        while start.elapsed().as_secs_f64() < SECONDS {
-            for _ in 0..8 {
-                sink = sink.wrapping_add(f(&input));
-            }
-            rounds += 8;
+        let (mut rounds, mut sink, start) = (0u64, 0usize, std::time::Instant::now());
+        while start.elapsed().as_secs_f64() < 0.5 {
+            sink ^= f(&input);
+            rounds += 1;
         }
-        let secs = start.elapsed().as_secs_f64();
-        let mbps = mb * rounds as f64 / secs;
-        std::println!("{name:>12}: {mbps:8.1} MB/s  (sink {sink})");
+        std::eprintln!(
+            "  {name:14} {:8.1} MB/s  ({rounds}x, sink {sink})",
+            mb * rounds as f64 / start.elapsed().as_secs_f64()
+        );
     };
-
-    measure("scan", &|b| scan(b).structural.count_ones());
     measure("scan_scalar", &|b| scan_scalar(b).structural.count_ones());
     measure("scan_swar", &|b| scan_swar(b).structural.count_ones());
-    // The AVX2 path exists only on x86_64, so on any other target there is a
-    // fourth line missing from this measurement rather than a fourth path.
     #[cfg(target_arch = "x86_64")]
     if has_avx2_pclmulqdq() {
-        // SAFETY: both features were just detected, which is the
-        // precondition of `scan_avx2`.
-        measure("scan_avx2", &|b| unsafe {
-            avx2::scan_avx2(b).structural.count_ones()
+        measure("scan_avx2", &|b| {
+            unsafe { avx2::scan_avx2(b) }.structural.count_ones()
         });
     }
     #[cfg(target_arch = "x86_64")]
     if has_avx512_json() {
-        // SAFETY: features were just detected.
-        measure("scan_avx512", &|b| unsafe {
-            avx512::scan_avx512(b).structural.count_ones()
+        measure("scan_avx512", &|b| {
+            unsafe { avx512::scan_avx512(b) }.structural.count_ones()
         });
-    }
-}
-
-#[test]
-fn compact_index_helpers_work_across_boundaries() {
-    let input = br#"{"a":"plain","b":"with\\escape","c":"ctrl\x01","d":{"nested":[1,2,3]},"e":42}"#;
-    let mut raw = input.to_vec();
-    // Inject a raw 0x01 control byte inside "c"'s string.
-    let pos_ctrl = raw.windows(4).position(|w| w == b"\\x01").unwrap();
-    raw[pos_ctrl] = 0x01;
-    let mut idx = CompactIndex::new();
-    scan_compact_into(&raw, &mut idx);
-
-    let open_a = raw.windows(3).position(|w| w == br#""a""#).unwrap();
-    assert_eq!(idx.next_quote_after(open_a), Some(open_a + 2));
-    assert!(!idx.span_has_backslash(open_a + 1, open_a + 2));
-
-    let esc_start = raw.windows(4).position(|w| w == b"with").unwrap();
-    assert!(idx.span_has_backslash(esc_start, esc_start + 12));
-
-    assert!(idx.has_ctrl_error);
-    assert_eq!(
-        idx.span_first_ctrl(pos_ctrl - 2, pos_ctrl + 2),
-        Some(pos_ctrl)
-    );
-    assert!(!idx.has_non_ascii);
-
-    // Container skip on "d": { ... }
-    let d_brace = raw.windows(9).position(|w| w == br#"{"nested""#).unwrap();
-    let tok_idx = idx
-        .tokens
-        .iter()
-        .position(|&t| t as usize == d_brace)
-        .unwrap();
-    let (close_pos, next_tok) = idx.skip_container_span(tok_idx).expect("closes");
-    assert_eq!(raw[close_pos], b'}');
-    assert_eq!(raw[idx.tokens[next_tok] as usize], b',');
-}
-
-#[test]
-fn compact_light_and_bitmasks_agree_across_kernels() {
-    let mut base = Vec::new();
-    for i in 0..8 {
-        base.extend_from_slice(
-            format!("{{\"id\":{i},\"text\":\"esc \\\" {i}\",\"arr\":[1,2]}},").as_bytes(),
-        );
-    }
-    for len in [0, 1, 17, 63, 64, 65, 127, 128, 129, 255, base.len()] {
-        let slice = &base[..len];
-        let mut full_sc = CompactIndex::new();
-        scan_compact_scalar_into(slice, &mut full_sc);
-
-        let mut light = CompactIndex::new();
-        scan_compact_into(slice, &mut light);
-        assert_eq!(light, full_sc, "compact dispatched len={len}");
-
-        let mut light_only = CompactIndex::new();
-        scan_compact_light_into(slice, &mut light_only);
-        assert_eq!(light_only.tokens, full_sc.tokens, "light tokens len={len}");
-        assert_eq!(
-            light_only.quote_words, full_sc.quote_words,
-            "light quote len={len}"
-        );
-        assert_eq!(light_only.string_backslashes, full_sc.string_backslashes);
-        assert_eq!(light_only.ctrl_words, full_sc.ctrl_words);
-        assert!(light_only.open_braces.is_empty());
-        assert!(light_only.close_braces.is_empty());
-
-        let mut bm_sc = CompactBitmasks::new();
-        scan_bitmasks_scalar_into(slice, &mut bm_sc);
-        let mut bm_disp = CompactBitmasks::new();
-        scan_bitmasks_into(slice, &mut bm_disp);
-        assert_eq!(bm_disp, bm_sc, "bitmasks dispatched vs scalar len={len}");
-
-        // Verify reconstructed tokens from `CompactBitmasks` match `CompactIndex::tokens`.
-        let mut rebuilt = Vec::new();
-        let mut cur = bm_disp.first_token();
-        while let Some(pos) = cur {
-            rebuilt.push(pos as u32);
-            cur = bm_disp.next_token_after(pos);
-        }
-        assert_eq!(rebuilt, full_sc.tokens, "bitmask tokens parity len={len}");
-
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2_pclmulqdq() {
-            let mut l2 = CompactIndex::new();
-            let mut b2 = CompactBitmasks::new();
-            unsafe {
-                avx2::scan_compact_light_avx2_into(slice, &mut l2);
-                avx2::scan_bitmasks_avx2_into(slice, &mut b2);
-            }
-            assert_eq!(l2.tokens, full_sc.tokens);
-            assert_eq!(b2, bm_sc);
-        }
-    }
-}
-
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[test]
-fn sse42_kernels_agree_with_scalar_across_lengths_and_modes() {
-    if !has_sse42() {
-        return;
-    }
-    let mut sample = Vec::new();
-    for i in 0..8usize {
-        sample.extend_from_slice(
-            format!(
-                "{{\"id\":{i},\"text\":\"esc \\\" \\\\\\\\ {i} café\",\"arr\":[1,2,true,null]}},"
-            )
-            .as_bytes(),
-        );
-    }
-    let mut with_ctrl = sample.clone();
-    with_ctrl[15] = 0x07;
-
-    for data in [&sample, &with_ctrl] {
-        for len in [
-            0,
-            1,
-            15,
-            16,
-            17,
-            31,
-            32,
-            63,
-            64,
-            65,
-            127,
-            128,
-            129,
-            255,
-            data.len(),
-        ] {
-            let slice = &data[..len];
-            let scalar_idx = scan_scalar(slice);
-            let mut full_sc = CompactIndex::new();
-            scan_compact_scalar_into(slice, &mut full_sc);
-            let mut bm_sc = CompactBitmasks::new();
-            scan_bitmasks_scalar_into(slice, &mut bm_sc);
-
-            unsafe {
-                let s_no_clmul = sse42::scan_sse42_inner::<false>(slice);
-                assert_eq!(
-                    first_difference(&scalar_idx, &s_no_clmul),
-                    None,
-                    "sse42 scan no-clmul len={len}"
-                );
-
-                let mut c_no_clmul = CompactIndex::new();
-                sse42::scan_compact_sse42_mode::<true, false>(slice, &mut c_no_clmul);
-                assert_eq!(c_no_clmul, full_sc, "sse42 compact no-clmul len={len}");
-
-                let mut l_no_clmul = CompactIndex::new();
-                sse42::scan_compact_sse42_mode::<false, false>(slice, &mut l_no_clmul);
-                assert_eq!(l_no_clmul.tokens, full_sc.tokens);
-                assert!(l_no_clmul.open_braces.is_empty());
-
-                let mut b_no_clmul = CompactBitmasks::new();
-                sse42::scan_bitmasks_sse42_mode::<false>(slice, &mut b_no_clmul);
-                assert_eq!(b_no_clmul, bm_sc, "sse42 bitmasks no-clmul len={len}");
-
-                if crate::detect::pclmulqdq() {
-                    let s_clmul = sse42::scan_sse42_inner::<true>(slice);
-                    assert_eq!(
-                        first_difference(&scalar_idx, &s_clmul),
-                        None,
-                        "sse42 scan clmul len={len}"
-                    );
-
-                    let mut c_clmul = CompactIndex::new();
-                    sse42::scan_compact_sse42_mode::<true, true>(slice, &mut c_clmul);
-                    assert_eq!(c_clmul, full_sc, "sse42 compact clmul len={len}");
-
-                    let mut b_clmul = CompactBitmasks::new();
-                    sse42::scan_bitmasks_sse42_mode::<true>(slice, &mut b_clmul);
-                    assert_eq!(b_clmul, bm_sc, "sse42 bitmasks clmul len={len}");
-                }
-            }
-        }
-    }
-}
-
-#[test]
-fn tokens_only_and_slim_bitmasks_agree_across_backends_and_lengths() {
-    let mut sample = Vec::new();
-    for i in 0..8usize {
-        sample.extend_from_slice(
-            format!("{{\"id\":{i},\"text\":\"esc \\\" \\\\\\\\ {i} café\",\"arr\":[1,2,{{\"k\":{i}}},true,null]}},")
-                .as_bytes(),
-        );
-    }
-    let mut with_ctrl = sample.clone();
-    with_ctrl[15] = 0x07;
-
-    for data in [&sample, &with_ctrl] {
-        for len in [
-            0,
-            1,
-            2,
-            15,
-            16,
-            17,
-            31,
-            32,
-            63,
-            64,
-            65,
-            127,
-            128,
-            129,
-            191,
-            192,
-            193,
-            255,
-            256,
-            257,
-            data.len(),
-        ] {
-            let slice = &data[..len];
-            let mut full_sc = CompactIndex::new();
-            scan_compact_scalar_into(slice, &mut full_sc);
-
-            let mut bm_sc = CompactBitmasks::new();
-            scan_bitmasks_scalar_into(slice, &mut bm_sc);
-
-            let mut tok_sc = CompactIndex::new();
-            scan_tokens_only_scalar_into(slice, &mut tok_sc);
-            assert_eq!(tok_sc.tokens, full_sc.tokens, "tok_sc tokens len={len}");
-            assert_eq!(tok_sc.has_backslash, full_sc.has_backslash);
-            assert_eq!(tok_sc.has_ctrl_error, full_sc.has_ctrl_error);
-            assert_eq!(tok_sc.end_in_string, full_sc.end_in_string);
-            assert_eq!(tok_sc.len, full_sc.len);
-            let sent_sc = unsafe { *tok_sc.tokens.as_ptr().add(tok_sc.tokens.len()) };
-            assert_eq!(sent_sc, len as u32);
-
-            let mut tok_disp = CompactIndex::new();
-            scan_tokens_only_into(slice, &mut tok_disp);
-            assert_eq!(tok_disp.tokens, full_sc.tokens, "tok_disp len={len}");
-            assert_eq!(tok_disp.has_backslash, full_sc.has_backslash);
-            assert_eq!(tok_disp.has_ctrl_error, full_sc.has_ctrl_error);
-            assert_eq!(tok_disp.end_in_string, full_sc.end_in_string);
-            let sent_disp = unsafe { *tok_disp.tokens.as_ptr().add(tok_disp.tokens.len()) };
-            assert_eq!(sent_disp, len as u32);
-
-            let mut slim_sc = SlimBitmasks::new();
-            scan_slim_bitmasks_scalar_into(slice, &mut slim_sc);
-            let mut slim_disp = SlimBitmasks::new();
-            scan_slim_bitmasks_into(slice, &mut slim_disp);
-            assert_eq!(slim_disp, slim_sc, "slim_disp vs slim_sc len={len}");
-            assert_eq!(slim_disp.blocks.len(), bm_sc.tokens_words.len());
-            for (wi, blk) in slim_disp.blocks.iter().enumerate() {
-                assert_eq!(blk.tokens, bm_sc.tokens_words[wi]);
-                assert_eq!(blk.open, bm_sc.open_braces[wi]);
-                assert_eq!(blk.close, bm_sc.close_braces[wi]);
-            }
-            assert_eq!(slim_disp.has_backslash, bm_sc.has_backslash);
-            assert_eq!(slim_disp.has_ctrl_error, bm_sc.has_ctrl_error);
-            assert_eq!(slim_disp.end_in_string, bm_sc.end_in_string);
-
-            // Check matching_close_byte agreement on every `{` and `[` token.
-            for &pos_u32 in &full_sc.tokens {
-                let pos = pos_u32 as usize;
-                if slice[pos] == b'{' || slice[pos] == b'[' {
-                    assert_eq!(
-                        slim_disp.matching_close_byte(pos),
-                        bm_sc.matching_close_byte(pos),
-                        "matching_close_byte pos={pos} len={len}"
-                    );
-                }
-            }
-
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-            unsafe {
-                if has_avx2_pclmulqdq() {
-                    let mut t2 = CompactIndex::new();
-                    avx2::scan_tokens_only_avx2_into(slice, &mut t2);
-                    assert_eq!(t2.tokens, full_sc.tokens);
-                    assert_eq!(*t2.tokens.as_ptr().add(t2.tokens.len()), len as u32);
-                    let mut s2 = SlimBitmasks::new();
-                    avx2::scan_slim_bitmasks_avx2_into(slice, &mut s2);
-                    assert_eq!(s2, slim_sc);
-                }
-                if has_sse42() {
-                    let mut ts0 = CompactIndex::new();
-                    sse42::scan_tokens_only_sse42_mode::<false>(slice, &mut ts0);
-                    assert_eq!(ts0.tokens, full_sc.tokens);
-                    assert_eq!(*ts0.tokens.as_ptr().add(ts0.tokens.len()), len as u32);
-                    let mut ss0 = SlimBitmasks::new();
-                    sse42::scan_slim_bitmasks_sse42_mode::<false>(slice, &mut ss0);
-                    assert_eq!(ss0, slim_sc);
-                    if crate::detect::pclmulqdq() {
-                        let mut ts1 = CompactIndex::new();
-                        sse42::scan_tokens_only_sse42_mode::<true>(slice, &mut ts1);
-                        assert_eq!(ts1.tokens, full_sc.tokens);
-                        let mut ss1 = SlimBitmasks::new();
-                        sse42::scan_slim_bitmasks_sse42_mode::<true>(slice, &mut ss1);
-                        assert_eq!(ss1, slim_sc);
-                    }
-                }
-            }
-        }
     }
 }

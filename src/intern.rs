@@ -1,250 +1,104 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The shadow of the arena's string table: the hash index that answers
-//! "have I seen this string?" without a scan.
-//!
-//! # Why this is not `std::collections::HashMap`
-//!
-//! The `alloc` crate has **no `HashMap`**. `std::collections::HashMap` is
-//! the only one the standard library offers, and it is `std` -- which is
-//! exactly what a `#![no_std]` build cannot have. What the `no_std` build
-//! had instead was a *scan* over the whole string table: a lookup compared
-//! the key's bytes against every string in the document, which is quadratic
-//! in the number of distinct keys.
-//!
-//! So this is a hash table, written for this crate: open addressing with
-//! linear probing, the key's hash stored beside its index, and the arena's
-//! own string table as the key storage. Three things came out of writing
-//! it. A slot that holds the *index* of the key does not hold a second copy
-//! of it, so the `std` build stopped paying one `String` allocation per
-//! distinct key. The slot carries the hash, so a probe compares 64 bits
-//! before it compares bytes, and a key that is not in the table is usually
-//! rejected by the first slot it touches. And the hash travels with the
-//! entry, so growing the table re-hashes nothing.
-//!
-//! # Collisions are answered, not assumed away
-//!
-//! Two different strings with the same hash are two different entries. The
-//! probe walks until it finds a free slot, and a candidate is accepted only
-//! when its *bytes* match, so a collision costs a longer walk and never a
-//! wrong answer. The test that forces every key into the same hash is
-//! `two_keys_with_one_hash_stay_two_entries`.
-//!
-//! # The hash is the one thing the two configurations do not share
-//!
-//! Everything above is the same code in both builds, and it is faster than
-//! what the `std` build had. The hash is not, and the difference is a
-//! capability, not a choice:
-//!
-//! * With `std`, the hash is the standard library's: SipHash-1-3, seeded
-//!   from the operating system. A document cannot be crafted to make its
-//!   keys collide, which matters for a tool that reads files it did not
-//!   write.
-//! * Without `std`, there is no entropy to seed with -- the `core` crate
-//!   has no random number generator, and the `libc` that a syscall would
-//!   need comes in with the `std` feature -- so the hash is this crate's
-//!   own, with a fixed seed, and it is the fast one.
-//!
-//! That is the whole reason the `no_std` configuration is the faster of the
-//! two on this path: it pays for a hash it can afford instead of one that
-//! resists an attacker, and it is not the only thing that got faster.
-//!
-//! The trade is worth writing down in both directions. The `std` build is
-//! the one most users run, and it keeps the flood-resistant hash. The
-//! `no_std` build is the one that reads a document an attacker may have
-//! written, and it does not: a document crafted so that all of its keys
-//! land in one bucket makes that build's interning quadratic, where the
-//! `std` build's stays linear. A `no_std` build that needs the resistance
-//! would have to bring an entropy source of its own.
-
-use alloc::string::String;
-use alloc::vec::Vec;
-
+//! Open-addressed string interning hash index for `Arena` and `FlatArena` (`#![no_std]` + `alloc`).
+use alloc::{string::String, vec::Vec};
 use core::fmt;
-
-/// One slot of the table.
-///
-/// The slot carries the key's hash *and* the key's index, so a probe reads
-/// one cache line and rejects a candidate on 64 bits before it compares a
-/// single byte.
 #[derive(Clone, Copy)]
 struct Slot {
-    /// The key's hash.
     hash: u64,
-    /// The key's index in the arena's string table, or [`Slot::FREE_INDEX`]
-    /// when the slot is free.
     index: usize,
 }
-
 impl Slot {
-    /// The index that marks a free slot.
     const FREE_INDEX: usize = usize::MAX;
-
-    /// What a free slot holds.
-    const FREE: Slot = Slot {
+    const FREE: Self = Self {
         hash: 0,
         index: Self::FREE_INDEX,
     };
 }
-
-/// A pre-hashed lookup key for repeated `object_get_known` / `FlatArena::get_known` queries.
+/// Pre-hashed lookup key for repeated `object_get_known` / `FlatArena::get_known` queries.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KnownKey<'a> {
     pub(crate) key: &'a str,
     pub(crate) hash: u64,
 }
-
 impl<'a> KnownKey<'a> {
-    /// Precompute the hash of `key` for this process.
-    #[inline]
-    #[must_use]
     pub fn new(key: &'a str) -> Self {
         Self {
             key,
             hash: hash_bytes(key.as_bytes()),
         }
     }
-
-    /// Return the underlying key string.
-    #[inline]
-    #[must_use]
     pub fn as_str(&self) -> &'a str {
         self.key
     }
-
-    /// Return the precomputed 64-bit hash.
-    #[inline]
-    #[must_use]
     pub fn hash(&self) -> u64 {
         self.hash
     }
 }
-
 impl<'a> From<&'a str> for KnownKey<'a> {
-    #[inline]
     fn from(key: &'a str) -> Self {
         Self::new(key)
     }
 }
-
-/// The shadow of a string table: the hash index from a string to its index.
-///
-/// The table is open addressing with linear probing, and it never fills
-/// past half: a fuller table probes longer, and the probe is the cost this
-/// table exists to remove. The capacity is a power of two, so the bucket is
-/// a mask and not a division.
-///
-/// The keys are not in here. A slot holds the *index* of the key in the
-/// arena's string table, and the comparison that decides whether a
-/// candidate is the key being looked for is made against that table --
-/// which is why [`StringIndex::lookup`] takes it.
-#[derive(Clone)]
+/// Open-addressed hash index from strings to arena indices (`slots.len()` is a power of two or `0`).
+#[derive(Clone, Default)]
 pub(crate) struct StringIndex {
-    /// The slots. `slots.len()` is a power of two, or zero.
     slots: Vec<Slot>,
-    /// The number of occupied slots.
     len: usize,
 }
-
-impl Default for StringIndex {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl fmt::Debug for StringIndex {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("StringIndex")
-            .field("len", &self.len())
+            .field("len", &self.len)
             .field("slots", &self.slots.len())
             .finish()
     }
 }
-
 impl StringIndex {
-    /// The smallest table the index ever allocates.
     const MIN_SLOTS: usize = 8;
-
-    /// A table with no entries.
-    pub(crate) fn new() -> Self {
-        Self {
-            slots: Vec::new(),
-            len: 0,
-        }
-    }
-
-    /// The hash of a string's bytes, using the process-wide fast hash.
     #[inline]
     pub(crate) fn hash_of(&self, bytes: &[u8]) -> u64 {
         hash_bytes(bytes)
     }
-
-    /// The number of strings in the table.
-    pub(crate) fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether the table holds no strings.
     pub(crate) fn is_empty(&self) -> bool {
         self.len == 0
     }
-
-    /// The number of slots the table has.
-    #[cfg(test)]
-    pub(crate) fn slots_len(&self) -> usize {
-        self.slots.len()
+    pub(crate) fn reset_with_cap(&mut self, expected_entries: usize) {
+        let want = Self::slots_for(expected_entries);
+        self.slots.clear();
+        self.slots.resize(want, Slot::FREE);
+        self.len = 0;
     }
-
-    /// Reserve room for `n` more strings.
-    ///
-    /// The parser knows how many strings a document carries before it
-    /// interns any of them, so this is where the table stops growing.
     pub(crate) fn reserve(&mut self, n: usize) {
         let want = self.len.saturating_add(n);
         if want.saturating_mul(2) > self.slots.len() {
             self.rehash(Self::slots_for(want));
         }
     }
-
-    /// The number of slots a table holding `n` entries needs.
-    ///
-    /// The table never fills past half, so the slots are twice the entries
-    /// -- rounded up to a power of two, because the bucket is a mask.
     fn slots_for(n: usize) -> usize {
-        let mut slots = Self::MIN_SLOTS;
-        while slots < n.saturating_mul(2) {
-            // The doubling saturates: the loop stops at the first power
-            // of two above `n`, and a table that large is not a table.
-            slots = slots.saturating_mul(2);
+        let mut s = Self::MIN_SLOTS;
+        while s < n.saturating_mul(2) {
+            s = s.saturating_mul(2);
         }
-        slots
+        s
     }
-
-    /// Move every entry into a fresh table of `slots` slots.
-    ///
-    /// The hash travels with the entry, so growing costs no re-hashing: a
-    /// key is hashed once, when it is interned, and never again.
     fn rehash(&mut self, slots: usize) {
-        let old = core::mem::take(&mut self.slots);
-        self.slots = alloc::vec![Slot::FREE; slots];
+        let old = core::mem::replace(&mut self.slots, alloc::vec![Slot::FREE; slots]);
         self.len = 0;
-        for slot in old {
-            if slot.index != Slot::FREE_INDEX {
-                self.place(slot.hash, slot.index);
+        for s in old {
+            if s.index != Slot::FREE_INDEX {
+                self.place(s.hash, s.index);
             }
         }
     }
-
-    /// The mask that turns a hash into a bucket.
+    #[inline(always)]
     fn mask(&self) -> usize {
-        debug_assert!(!self.slots.is_empty(), "the mask of an empty table");
+        debug_assert!(!self.slots.is_empty());
         self.slots.len() - 1
     }
-
-    /// Put `(hash, index)` in the first free slot of its probe sequence.
+    #[inline]
     fn place(&mut self, hash: u64, index: usize) {
-        let mask = self.mask();
-        let mut slot = (hash as usize) & mask;
+        let (mask, mut slot) = (self.mask(), (hash as usize) & self.mask());
         loop {
             if self.slots[slot].index == Slot::FREE_INDEX {
                 self.slots[slot] = Slot { hash, index };
@@ -254,35 +108,31 @@ impl StringIndex {
             slot = (slot + 1) & mask;
         }
     }
-
-    /// The index of `probe` in the string table, if it is in there.
-    ///
-    /// `hash` must be the hash of `probe`'s bytes, and `strings` the table
-    /// the index refers to. A candidate is accepted only when its bytes
-    /// match, so a hash collision costs a longer walk and not a wrong
-    /// answer.
-    pub(crate) fn lookup(&self, hash: u64, probe: &str, strings: &[String]) -> Option<usize> {
+    #[inline(always)]
+    pub(crate) fn lookup_with<'a, F>(&self, hash: u64, probe: &[u8], get: F) -> Option<usize>
+    where
+        F: Fn(usize) -> &'a [u8],
+    {
         if self.is_empty() {
             return None;
         }
-        let mask = self.mask();
-        let mut slot = (hash as usize) & mask;
+        let (mask, mut slot) = (self.mask(), (hash as usize) & self.mask());
         loop {
-            let entry = self.slots[slot];
+            let entry = unsafe { *self.slots.get_unchecked(slot) };
             if entry.index == Slot::FREE_INDEX {
                 return None;
             }
-            if entry.hash == hash {
-                let index = entry.index;
-                if strings[index] == probe {
-                    return Some(index);
-                }
+            if entry.hash == hash && get(entry.index) == probe {
+                return Some(entry.index);
             }
             slot = (slot + 1) & mask;
         }
     }
-
-    /// Record that the string at `index` hashes to `hash`.
+    #[inline]
+    pub(crate) fn lookup(&self, hash: u64, probe: &str, strings: &[String]) -> Option<usize> {
+        self.lookup_with(hash, probe.as_bytes(), |i| strings[i].as_bytes())
+    }
+    #[inline]
     pub(crate) fn insert(&mut self, hash: u64, index: usize) {
         if (self.len + 1).saturating_mul(2) > self.slots.len() {
             self.rehash(Self::slots_for(self.len + 1));
@@ -290,63 +140,80 @@ impl StringIndex {
         self.place(hash, index);
     }
 }
-
-/// Default odd 64-bit mixing constants (used directly in `no_std`, or to
-/// initialize the per-process OS-seeded pair in `std`).
 const MIX_A: u64 = 0x9E37_79B9_7F4A_7C15;
 const MIX_B: u64 = 0xC2B2_AE3D_27D4_EB4F;
-
 #[cfg(feature = "std")]
 static PROCESS_SEEDS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
-
 #[cfg(feature = "std")]
 #[inline]
 fn process_seeds() -> (u64, u64) {
     *PROCESS_SEEDS.get_or_init(|| {
         use core::hash::BuildHasher;
         let rs = std::collections::hash_map::RandomState::new();
-        let a = rs.hash_one(MIX_A) | 1;
-        let b = rs.hash_one(MIX_B) | 1;
-        (a, b)
+        (rs.hash_one(MIX_A) | 1, rs.hash_one(MIX_B) | 1)
     })
 }
-
 #[cfg(not(feature = "std"))]
 #[inline]
 const fn process_seeds() -> (u64, u64) {
     (MIX_A, MIX_B)
 }
-
+#[inline(always)]
+fn read_tail_u64(rest: &[u8]) -> u64 {
+    let n = rest.len();
+    unsafe {
+        match n {
+            0 => 0,
+            1 => u64::from(*rest.get_unchecked(0)),
+            2 => u64::from(u16::from_le_bytes([
+                *rest.get_unchecked(0),
+                *rest.get_unchecked(1),
+            ])),
+            3 => {
+                u64::from(u16::from_le_bytes([
+                    *rest.get_unchecked(0),
+                    *rest.get_unchecked(1),
+                ])) | (u64::from(*rest.get_unchecked(2)) << 16)
+            }
+            _ => {
+                let lo = u32::from_le_bytes((rest.as_ptr() as *const [u8; 4]).read_unaligned());
+                let hi = u32::from_le_bytes(
+                    (rest.as_ptr().add(n - 4) as *const [u8; 4]).read_unaligned(),
+                );
+                u64::from(lo) | (u64::from(hi) << ((n - 4) * 8))
+            }
+        }
+    }
+}
 /// Fast 128-bit multiply-xor-fold hash of `bytes` using process-wide seeds.
 #[inline]
 pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     let (seed_a, seed_b) = process_seeds();
-    let mut hash = seed_a ^ (bytes.len() as u64).wrapping_mul(seed_b);
-    let (chunks, rest) = bytes.as_chunks::<8>();
-    for &chunk in chunks {
-        let word = u64::from_le_bytes(chunk);
+    let (mut hash, mut p, mut rem) = (
+        seed_a ^ (bytes.len() as u64).wrapping_mul(seed_b),
+        bytes.as_ptr(),
+        bytes.len(),
+    );
+    while rem >= 8 {
+        let word = u64::from_le(unsafe { (p as *const u64).read_unaligned() });
         hash = mix(hash ^ word, seed_b);
+        p = unsafe { p.add(8) };
+        rem -= 8;
     }
-    if !rest.is_empty() {
-        let mut buf = [0u8; 8];
-        buf[..rest.len()].copy_from_slice(rest);
-        let word = u64::from_le_bytes(buf);
-        hash = mix(hash ^ word, (rest.len() as u64) ^ seed_a);
+    if rem != 0 {
+        hash = mix(
+            hash ^ read_tail_u64(unsafe { core::slice::from_raw_parts(p, rem) }),
+            (rem as u64) ^ seed_a,
+        );
     }
     finish(hash, seed_a, seed_b)
 }
-
-/// The multiply: the high half of a 64x64 product folded into the low one.
-#[inline]
+#[inline(always)]
 fn mix(x: u64, y: u64) -> u64 {
     let full = (x as u128).wrapping_mul(y as u128);
-    let low = full as u64;
-    let high = (full >> 64) as u64;
-    low ^ high
+    (full as u64) ^ ((full >> 64) as u64)
 }
-
-/// The finalizer: move the entropy down to the bits the table reads.
-#[inline]
+#[inline(always)]
 fn finish(mut hash: u64, seed_a: u64, seed_b: u64) -> u64 {
     hash ^= hash >> 32;
     hash = hash.wrapping_mul(seed_a);
@@ -354,204 +221,119 @@ fn finish(mut hash: u64, seed_a: u64, seed_b: u64) -> u64 {
     hash = hash.wrapping_mul(seed_b);
     hash ^ (hash >> 32)
 }
-
 #[cfg(test)]
 mod tests {
     use super::StringIndex;
-
-    use alloc::string::String;
-    use alloc::vec::Vec;
-
+    use alloc::{string::String, vec::Vec};
     use std::collections::{HashMap, HashSet};
-
-    /// The keys the tests use: short, and with the shape a JSON key has.
+    #[cfg(test)]
+    impl StringIndex {
+        fn new() -> Self {
+            Self::default()
+        }
+        fn len(&self) -> usize {
+            self.len
+        }
+        fn slots_len(&self) -> usize {
+            self.slots.len()
+        }
+    }
     fn keys(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("key_{i:06}")).collect()
     }
-
-    /// A table over `keys`, and the string table its indices refer to.
     fn build(keys: &[String]) -> (StringIndex, Vec<String>) {
         let mut index = StringIndex::new();
-        let mut strings = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            let hash = index.hash_of(key.as_bytes());
-            index.insert(hash, i);
-            strings.push(key.clone());
-        }
+        let strings: Vec<_> = keys
+            .iter()
+            .enumerate()
+            .map(|(i, k)| {
+                index.insert(index.hash_of(k.as_bytes()), i);
+                k.clone()
+            })
+            .collect();
         (index, strings)
     }
-
     #[test]
-    fn every_key_is_found_where_it_was_put() {
-        let keys = keys(1_000);
-        let (index, strings) = build(&keys);
-        assert_eq!(index.len(), keys.len());
-        for (i, key) in keys.iter().enumerate() {
-            assert_eq!(
-                index.lookup(index.hash_of(key.as_bytes()), key, &strings),
-                Some(i),
-                "key {key} was not found at {i}"
-            );
+    fn lookup_growth_and_collisions() {
+        for n in [1_000usize, 20_000] {
+            let ks = keys(n);
+            let (idx, ss) = build(&ks);
+            assert_eq!(idx.len(), ks.len());
+            for (i, k) in ks.iter().enumerate() {
+                assert_eq!(idx.lookup(idx.hash_of(k.as_bytes()), k, &ss), Some(i));
+            }
         }
-    }
-
-    #[test]
-    fn a_key_that_was_never_put_is_not_found() {
-        let keys = keys(64);
-        let (index, strings) = build(&keys);
-        for missing in ["", "key", "key_000064", "KEY_000001", "key_000001 "] {
-            assert_eq!(
-                index.lookup(index.hash_of(missing.as_bytes()), missing, &strings),
-                None,
-                "{missing} was found and was never put"
-            );
+        let (i64, s64) = build(&keys(64));
+        for m in ["", "key", "key_000064", "KEY_000001", "key_000001 "] {
+            assert_eq!(i64.lookup(i64.hash_of(m.as_bytes()), m, &s64), None);
         }
-    }
-
-    #[test]
-    fn the_table_agrees_with_the_standard_library() {
-        // The oracle: the standard library's map, which the test harness
-        // links even in the `no_std` configuration.
-        let keys = keys(2_000);
-        let mut oracle: HashMap<&str, usize> = HashMap::new();
-        for (i, key) in keys.iter().enumerate() {
-            oracle.insert(key.as_str(), i);
+        let ks2k = keys(2_000);
+        let o: HashMap<&str, usize> = ks2k
+            .iter()
+            .enumerate()
+            .map(|(i, k)| (k.as_str(), i))
+            .collect();
+        let (i2k, s2k) = build(&ks2k);
+        assert_eq!(i2k.len(), o.len());
+        for (k, w) in &o {
+            assert_eq!(i2k.lookup(i2k.hash_of(k.as_bytes()), k, &s2k), Some(*w));
         }
-        let (index, strings) = build(&keys);
-        for (key, want) in &oracle {
-            assert_eq!(
-                index.lookup(index.hash_of(key.as_bytes()), key, &strings),
-                Some(*want),
-                "the table and the standard library disagree about {key}"
-            );
-        }
-        assert_eq!(index.len(), oracle.len());
+        let used: HashSet<u64> = keys(4096)
+            .iter()
+            .map(|k| i2k.hash_of(k.as_bytes()) & 0xFFF)
+            .collect();
+        assert!(used.len() > 2_000, "buckets={}", used.len());
     }
-
     #[test]
-    fn two_keys_with_one_hash_stay_two_entries() {
-        // Every key in the same bucket: the table has to walk past the
-        // first one to find the second, and has to keep both.
-        let strings = vec![String::from("alpha"), String::from("beta")];
-        let mut index = StringIndex::new();
-        index.insert(42, 0);
-        index.insert(42, 1);
-        assert_eq!(index.len(), 2);
-        assert_eq!(index.lookup(42, "alpha", &strings), Some(0));
-        assert_eq!(index.lookup(42, "beta", &strings), Some(1));
-        assert_eq!(index.lookup(42, "gamma", &strings), None);
-    }
-
-    #[test]
-    fn the_table_survives_growth() {
-        // Every growth re-places every entry, so a table that has grown
-        // many times is the one that can lose an entry.
-        let keys = keys(20_000);
-        let (index, strings) = build(&keys);
-        assert_eq!(index.len(), keys.len());
-        for (i, key) in keys.iter().enumerate() {
-            assert_eq!(
-                index.lookup(index.hash_of(key.as_bytes()), key, &strings),
-                Some(i),
-                "key {key} was lost by a growth"
-            );
-        }
-    }
-
-    #[test]
-    fn the_hash_spreads_the_keys_over_the_buckets() {
-        // The table picks its bucket from the low bits of the hash, so the
-        // low bits have to carry the entropy. 4096 keys over 4096 buckets
-        // fill about 2600 of them even with a perfect hash -- a hash that
-        // left its entropy in the high bits would fill a handful.
-        let index = StringIndex::new();
-        let mut used: HashSet<u64> = HashSet::new();
-        for key in keys(4096) {
-            used.insert(index.hash_of(key.as_bytes()) & 0xFFF);
+    fn hash_collisions_load_factor_and_cross_thread() {
+        let (mut idx, mut ss) = (StringIndex::new(), Vec::new());
+        let kw = [
+            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+        ];
+        for (i, k) in kw.iter().enumerate() {
+            idx.insert(42, i);
+            ss.push(String::from(*k));
+            if i == 1 {
+                assert_eq!(
+                    (
+                        idx.len(),
+                        idx.lookup(42, "alpha", &ss),
+                        idx.lookup(42, "beta", &ss),
+                        idx.lookup(42, "gamma", &ss)
+                    ),
+                    (2, Some(0), Some(1), None)
+                );
+            }
         }
         assert!(
-            used.len() > 2_000,
-            "the low bits carried only {} of 4096 buckets",
-            used.len()
+            idx.slots_len() > 8 && idx.len() == ss.len() && idx.lookup(42, "absent", &ss).is_none()
         );
-    }
-
-    #[test]
-    fn two_keys_with_one_hash_survive_a_growth() {
-        // The collision and the growth together: a table that has to
-        // re-place eight entries that all claim the same bucket has to
-        // keep their order, or the lookup walks past the one it wanted.
-        let keys: Vec<String> = [
-            "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
-        ]
-        .iter()
-        .map(|k| String::from(*k))
-        .collect();
-        let mut index = StringIndex::new();
-        let mut strings = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            index.insert(42, i);
-            strings.push(key.clone());
+        for (i, k) in ss.iter().enumerate() {
+            assert_eq!(idx.lookup(42, k, &ss), Some(i));
         }
-        // Eight entries in a table that holds half of eight slots is the
-        // point where the table has to grow.
-        assert!(index.slots_len() > 8, "the table did not grow");
-        assert_eq!(index.len(), keys.len());
-        for (i, key) in keys.iter().enumerate() {
-            assert_eq!(
-                index.lookup(42, key, &strings),
-                Some(i),
-                "the key {key} was lost by a growth"
-            );
+        let (mut half, mut hs) = (StringIndex::new(), Vec::new());
+        for (i, k) in keys(500).into_iter().enumerate() {
+            half.insert(half.hash_of(k.as_bytes()), i);
+            hs.push(k);
+            assert!(half.len() * 2 <= half.slots_len());
         }
-        assert_eq!(index.lookup(42, "absent", &strings), None);
-    }
-
-    #[test]
-    fn the_table_never_fills_past_half() {
-        // The load factor is the table's performance contract: a table
-        // that fills up probes longer and longer.
-        let mut index = StringIndex::new();
-        let keys = keys(500);
-        let mut strings = Vec::new();
-        for (i, key) in keys.iter().enumerate() {
-            let hash = index.hash_of(key.as_bytes());
-            index.insert(hash, i);
-            strings.push(key.clone());
-            assert!(
-                index.len() * 2 <= index.slots_len(),
-                "the table holds {} entries in {} slots",
-                index.len(),
-                index.slots_len()
-            );
-        }
-        // And the same after a reservation that sizes it in one go.
-        let mut reserved = StringIndex::new();
-        reserved.reserve(1_000);
-        assert!(reserved.slots_len() >= 2_000);
-        assert!(reserved.len() * 2 <= reserved.slots_len());
-    }
-
-    #[test]
-    fn an_arena_built_on_one_thread_is_readable_on_another() {
-        // The hash belongs to the table, not to the thread that fills it.
-        // A hash that changed from one thread to the next would put the
-        // same string in two buckets: the lookup would miss a key that is
-        // there, and the string would be interned twice.
+        let mut res = StringIndex::new();
+        res.reserve(1_000);
+        assert!(res.slots_len() >= 2_000 && res.len() * 2 <= res.slots_len());
         let mut arena = crate::value::Arena::new();
         arena.intern(String::from("alpha"));
         arena.intern(String::from("beta"));
-        let (first, before, after) = std::thread::spawn(move || {
-            let before = arena.strings().len();
-            let first = arena.intern(String::from("alpha"));
-            let second = arena.intern(String::from("alpha"));
-            assert_eq!(first, second, "the same text got two indices");
-            (first, before, arena.strings().len())
+        let r = std::thread::spawn(move || {
+            let b = arena.strings().len();
+            let (f, s) = (
+                arena.intern(String::from("alpha")),
+                arena.intern(String::from("alpha")),
+            );
+            assert_eq!(f, s);
+            (f, b, arena.strings().len())
         })
         .join()
-        .expect("the other thread panicked");
-        assert_eq!(first, 0);
-        assert_eq!(before, 2);
-        assert_eq!(after, 2, "the string was interned a second time");
+        .unwrap();
+        assert_eq!(r, (0, 2, 2));
     }
 }

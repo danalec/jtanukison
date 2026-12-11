@@ -1,26 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! 512-bit Diodic N-Gram signatures for zero-parse JSON document pruning.
-//!
-//! Adapted from `rgx-core::ngram` with **entropy partitioning** for 64 KiB
-//! NDJSON page blocks:
-//! - Words `0..4` (256 bits): forward (`0..2`) and reverse (`2..4`) hashes of
-//!   digit-free structural/string 4-grams.
-//! - Words `4..8` (256 bits): forward (`4..6`) and reverse (`6..8`) hashes of
-//!   digit-bearing 4-grams (IDs, timestamps, metrics).
-//!
-//! Isolating high-entropy numeric runs prevents them from saturating structural
-//! and key-value 4-grams on multi-kilobyte blocks while preserving zero false negatives.
-
+crate::x86_sse2! { use crate::detect; }
 use alloc::vec::Vec;
-
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse2"
-))]
-use crate::detect;
-
-/// Byte background frequency rank (lower = rarer), from `rgx-core::frequency`.
 #[rustfmt::skip]
 pub(crate) const RANK: [u8; 256] = [
     55, 52, 51, 50, 49, 48, 47, 46, 45, 103, 242, 66, 67, 229, 44, 43, 42, 41, 40, 39, 38, 37, 36,
@@ -38,708 +20,417 @@ pub(crate) const RANK: [u8; 256] = [
     255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255,
     255,
 ];
-
 /// Noise 4-gram cost threshold (`255^4 = 4_228_250_625`).
 pub const NOISE_THRESHOLD_COST: u64 = 3_800_000_000;
-
-#[inline(always)]
-fn gram_cost(g: &[u8]) -> u64 {
-    u64::from(RANK[g[0] as usize])
-        * u64::from(RANK[g[1] as usize])
-        * u64::from(RANK[g[2] as usize])
-        * u64::from(RANK[g[3] as usize])
+const REV_MUL: u64 = 0x517c_c1b7_2722_0a95;
+macro_rules! const_tbl {
+    ($ty:ty; $i:ident => $e:expr) => {{
+        let (mut t, mut $i) = ([0 as $ty; 256], 0usize);
+        while $i < 256 {
+            t[$i] = $e;
+            $i += 1;
+        }
+        t
+    }};
 }
-
+const FWD_M: [u8; 256] = const_tbl!(u8; i => ((i as u8) ^ RANK[i].wrapping_shl(4)) & 0x7F);
+const FWD_S0: [u8; 256] = const_tbl!(u8; i => (0x25u8 ^ FWD_M[i]).wrapping_mul(0x33) & 0x7F);
+const REV_M: [u16; 256] = const_tbl!(u16; i => (i as u16) ^ ((RANK[i] as u16) << 5));
+const REV_S0: [u64; 256] = const_tbl!(u64; i => (0x9e37_79b9_7f4a_7c15u64 ^ (REV_M[i] as u64)).rotate_left(11).wrapping_mul(REV_MUL));
+macro_rules! dispatch_ngram {
+    ($x512:expr, $x256:expr, $x128:expr, $neon:expr, $wasm:expr, $scalar:expr) => {{
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        if detect::avx512bw() {
+            return unsafe { $x512 };
+        }
+        #[cfg(all(
+            any(target_arch = "x86_64", target_arch = "x86"),
+            target_feature = "sse2"
+        ))]
+        {
+            if detect::avx2() {
+                return unsafe { $x256 };
+            }
+            if detect::sse4_1() {
+                return unsafe { $x128 };
+            }
+        }
+        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+        {
+            return $neon;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            return $wasm;
+        }
+        #[allow(unreachable_code)]
+        $scalar
+    }};
+}
+fn fwd_bit4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    let h = FWD_S0[b0 as usize] ^ FWD_M[b1 as usize];
+    let h = (h.wrapping_mul(0x33) ^ FWD_M[b2 as usize]).wrapping_mul(0x33) ^ FWD_M[b3 as usize];
+    u32::from(h.wrapping_mul(0x33) & 0x7F)
+}
+#[inline(always)]
+fn rev_bit4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
+    let step = |h: u64, b: u8| {
+        (h ^ u64::from(REV_M[b as usize]))
+            .rotate_left(11)
+            .wrapping_mul(REV_MUL)
+    };
+    (step(step(step(REV_S0[b3 as usize], b2), b1), b0) & 0x7F) as u32
+}
 /// 512-bit (64-byte cache-line-aligned) diodic n-gram signature.
 #[repr(C, align(64))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct JsonSig512 {
     w: [u64; 8],
 }
-
 impl JsonSig512 {
-    /// Insert one 4-gram into its entropy partition if below [`NOISE_THRESHOLD_COST`].
     #[inline(always)]
     pub fn insert_ngram(&mut self, gram: &[u8]) {
-        if gram.len() < 4 || gram_cost(gram) > NOISE_THRESHOLD_COST {
+        if gram.len() < 4
+            || (0..4).fold(1u64, |acc, k| acc * u64::from(RANK[gram[k] as usize]))
+                > NOISE_THRESHOLD_COST
+        {
             return;
         }
-        let h1 = hash_ngram_forward(gram);
-        let h2 = hash_ngram_reverse(gram);
-        let has_digit = gram[0].is_ascii_digit()
-            || gram[1].is_ascii_digit()
-            || gram[2].is_ascii_digit()
-            || gram[3].is_ascii_digit();
-        let base = if has_digit { 4 } else { 0 };
-        let word_fwd = base + (((h1 >> 6) & 1) as usize);
-        let word_rev = base + 2 + (((h2 >> 6) & 1) as usize);
-        self.w[word_fwd] |= 1u64 << (h1 & 63);
-        self.w[word_rev] |= 1u64 << (h2 & 63);
+        let h1 = fwd_bit4(gram[0], gram[1], gram[2], gram[3]);
+        let h2 = rev_bit4(gram[0], gram[1], gram[2], gram[3]);
+        let base = if gram[..4].iter().any(|b| b.is_ascii_digit()) {
+            4
+        } else {
+            0
+        };
+        self.w[base + ((h1 >> 6) as usize)] |= 1u64 << (h1 & 63);
+        self.w[base + 2 + ((h2 >> 6) as usize)] |= 1u64 << (h2 & 63);
     }
-
-    /// Construct from raw words read from disk.
-    #[inline]
-    #[must_use]
     pub const fn from_words(w: [u64; 8]) -> Self {
         Self { w }
     }
-
-    /// Extract raw words for serialization.
-    #[inline]
-    #[must_use]
     pub const fn into_words(self) -> [u64; 8] {
         self.w
     }
-
-    /// True if `self` is empty/unknown (all zeros).
-    #[inline]
-    #[must_use]
     pub fn is_zero(&self) -> bool {
         self.w == [0; 8]
     }
-
-    /// True when every query bit is present here (or when `self` is all-zero,
-    /// which stands down to preserve zero false negatives).
     #[inline]
-    #[must_use]
     pub fn contains_query(&self, q: &JsonSig512) -> bool {
         if self.w == [0; 8] {
             return true;
         }
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if detect::avx512bw() {
-            // SAFETY: `avx512bw` implies `avx512f`.
-            return unsafe { contains_avx512(&self.w, &q.w) };
+        dispatch_ngram!(
+            x86::contains_avx512(&self.w, &q.w),
+            x86::contains_avx2(&self.w, &q.w),
+            x86::contains_sse41(&self.w, &q.w),
+            neon_n::contains(&self.w, &q.w),
+            wasm_n::contains(&self.w, &q.w),
+            (0..8).all(|i| (self.w[i] & q.w[i]) == q.w[i])
+        )
+    }
+    pub fn contains_any_query(&self, queries: &[JsonSig512]) -> bool {
+        queries.is_empty() || self.is_zero() || queries.iter().any(|q| self.contains_query(q))
+    }
+}
+#[inline(always)]
+fn filter_active<'a, F: Fn(u32) -> &'a [u64; 8]>(
+    active: Vec<u32>,
+    sig_at: &F,
+    mut keep_fn: impl FnMut(&[u64; 8]) -> bool,
+) -> (Vec<u32>, usize) {
+    let (mut pruned, mut out) = (0usize, Vec::with_capacity(active.len()));
+    for i in active {
+        if keep_fn(sig_at(i)) {
+            out.push(i);
+        } else {
+            pruned += 1;
         }
-        #[cfg(all(
-            any(target_arch = "x86_64", target_arch = "x86"),
-            target_feature = "sse2"
-        ))]
-        {
-            if detect::avx2() {
-                // SAFETY: `avx2` verified by runtime probe.
-                return unsafe { contains_avx2(&self.w, &q.w) };
+    }
+    (out, pruned)
+}
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+mod x86 {
+    use super::*;
+    use crate::x86_arch::*;
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    pub(super) unsafe fn contains_avx512(doc: &[u64; 8], q: &[u64; 8]) -> bool {
+        unsafe {
+            let m = _mm512_andnot_si512(
+                _mm512_loadu_si512(doc.as_ptr() as _),
+                _mm512_loadu_si512(q.as_ptr() as _),
+            );
+            _mm512_test_epi64_mask(m, m) == 0
+        }
+    }
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    pub(super) unsafe fn contains_avx2(doc: &[u64; 8], q: &[u64; 8]) -> bool {
+        unsafe {
+            let (dp, qp) = (doc.as_ptr() as *const __m256i, q.as_ptr() as *const __m256i);
+            let m = _mm256_or_si256(
+                _mm256_andnot_si256(_mm256_loadu_si256(dp), _mm256_loadu_si256(qp)),
+                _mm256_andnot_si256(_mm256_loadu_si256(dp.add(1)), _mm256_loadu_si256(qp.add(1))),
+            );
+            _mm256_testz_si256(m, m) == 1
+        }
+    }
+    #[target_feature(enable = "sse4.1")]
+    #[inline]
+    pub(super) unsafe fn contains_sse41(doc: &[u64; 8], q: &[u64; 8]) -> bool {
+        unsafe {
+            let (dp, qp, mut m) = (
+                doc.as_ptr() as *const __m128i,
+                q.as_ptr() as *const __m128i,
+                _mm_setzero_si128(),
+            );
+            for k in 0..4 {
+                m = _mm_or_si128(
+                    m,
+                    _mm_andnot_si128(_mm_loadu_si128(dp.add(k)), _mm_loadu_si128(qp.add(k))),
+                );
             }
-            if detect::sse4_1() {
-                // SAFETY: `sse4_1` verified by runtime probe.
-                return unsafe { contains_sse41(&self.w, &q.w) };
-            }
+            _mm_testz_si128(m, m) == 1
         }
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        {
-            return contains_neon(&self.w, &q.w);
-        }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-        {
-            return contains_wasm(&self.w, &q.w);
-        }
-        #[allow(unreachable_code)]
-        {
-            for i in 0..8 {
-                if (self.w[i] & q.w[i]) != q.w[i] {
-                    return false;
+    }
+    macro_rules! def_prune_x86 {
+        ($fn_name:ident, $feat:literal, $contains:ident) => {
+            #[target_feature(enable = $feat)]
+            pub(super) unsafe fn $fn_name<'a, F: Fn(u32) -> &'a [u64; 8]>(
+                active: Vec<u32>,
+                queries: &[JsonSig512],
+                sig_at: F,
+            ) -> (Vec<u32>, usize) {
+                unsafe {
+                    if queries.len() == 1 {
+                        let q0 = queries[0].w;
+                        return filter_active(active, &sig_at, |doc| {
+                            *doc == [0; 8] || $contains(doc, &q0)
+                        });
+                    }
+                    filter_active(active, &sig_at, |doc| {
+                        *doc == [0; 8] || queries.iter().any(|q| $contains(doc, &q.w))
+                    })
                 }
             }
-            true
-        }
+        };
     }
-
-    /// True when `self` is all-zero (stand down), `queries` is empty (no pruning),
-    /// or at least one branch in `queries` matches `self` (zero false negatives).
-    #[inline]
-    #[must_use]
-    pub fn contains_any_query(&self, queries: &[JsonSig512]) -> bool {
-        if queries.is_empty() || self.is_zero() {
-            return true;
-        }
-        queries.iter().any(|q| self.contains_query(q))
-    }
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f")]
-#[inline]
-unsafe fn contains_avx512(doc: &[u64; 8], query: &[u64; 8]) -> bool {
-    use core::arch::x86_64::*;
-    // SAFETY: 64-byte `[u64; 8]` loads are in bounds; AVX-512F enabled.
-    unsafe {
-        let a = _mm512_loadu_si512(doc.as_ptr() as *const __m512i);
-        let b = _mm512_loadu_si512(query.as_ptr() as *const __m512i);
-        let missing = _mm512_andnot_si512(a, b);
-        _mm512_test_epi64_mask(missing, missing) == 0
-    }
-}
-
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse2"
-))]
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn contains_avx2(doc: &[u64; 8], query: &[u64; 8]) -> bool {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-    // SAFETY: `[u64; 8]` is 64 bytes; two 32-byte loads per slice are in bounds.
-    unsafe {
-        let a0 = _mm256_loadu_si256(doc.as_ptr() as *const __m256i);
-        let b0 = _mm256_loadu_si256(query.as_ptr() as *const __m256i);
-        let a1 = _mm256_loadu_si256(doc.as_ptr().add(4) as *const __m256i);
-        let b1 = _mm256_loadu_si256(query.as_ptr().add(4) as *const __m256i);
-        let missing = _mm256_or_si256(_mm256_andnot_si256(a0, b0), _mm256_andnot_si256(a1, b1));
-        _mm256_testz_si256(missing, missing) == 1
-    }
+    def_prune_x86!(prune_avx512, "avx512f", contains_avx512);
+    def_prune_x86!(prune_avx2, "avx2", contains_avx2);
+    def_prune_x86!(prune_sse41, "sse4.1", contains_sse41);
 }
-
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse2"
-))]
-#[target_feature(enable = "sse4.1")]
-#[inline]
-unsafe fn contains_sse41(doc: &[u64; 8], query: &[u64; 8]) -> bool {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-    // SAFETY: `[u64; 8]` is 64 bytes; four 16-byte loads per slice are in bounds.
-    unsafe {
-        let dp = doc.as_ptr() as *const __m128i;
-        let qp = query.as_ptr() as *const __m128i;
-        let m0 = _mm_andnot_si128(_mm_loadu_si128(dp), _mm_loadu_si128(qp));
-        let m1 = _mm_andnot_si128(_mm_loadu_si128(dp.add(1)), _mm_loadu_si128(qp.add(1)));
-        let m2 = _mm_andnot_si128(_mm_loadu_si128(dp.add(2)), _mm_loadu_si128(qp.add(2)));
-        let m3 = _mm_andnot_si128(_mm_loadu_si128(dp.add(3)), _mm_loadu_si128(qp.add(3)));
-        let missing = _mm_or_si128(_mm_or_si128(m0, m1), _mm_or_si128(m2, m3));
-        _mm_testz_si128(missing, missing) == 1
-    }
-}
-
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-#[inline]
-fn contains_neon(doc: &[u64; 8], query: &[u64; 8]) -> bool {
+mod neon_n {
     use core::arch::aarch64::*;
-    // SAFETY: `[u64; 8]` is 64 bytes; four 16-byte loads per slice are in bounds.
-    unsafe {
-        let dp = doc.as_ptr();
-        let qp = query.as_ptr();
-        let m0 = vbicq_u64(vld1q_u64(qp), vld1q_u64(dp));
-        let m1 = vbicq_u64(vld1q_u64(qp.add(2)), vld1q_u64(dp.add(2)));
-        let m2 = vbicq_u64(vld1q_u64(qp.add(4)), vld1q_u64(dp.add(4)));
-        let m3 = vbicq_u64(vld1q_u64(qp.add(6)), vld1q_u64(dp.add(6)));
-        let missing = vorrq_u64(vorrq_u64(m0, m1), vorrq_u64(m2, m3));
-        vmaxvq_u32(vreinterpretq_u32_u64(missing)) == 0
+    #[inline]
+    pub(super) fn contains(doc: &[u64; 8], q: &[u64; 8]) -> bool {
+        unsafe {
+            let (dp, qp, mut m) = (doc.as_ptr(), q.as_ptr(), vdupq_n_u64(0));
+            for k in 0..4 {
+                m = vorrq_u64(
+                    m,
+                    vbicq_u64(vld1q_u64(qp.add(k * 2)), vld1q_u64(dp.add(k * 2))),
+                );
+            }
+            vmaxvq_u32(vreinterpretq_u32_u64(m)) == 0
+        }
     }
 }
-
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-#[inline]
-fn contains_wasm(doc: &[u64; 8], query: &[u64; 8]) -> bool {
+mod wasm_n {
     use core::arch::wasm32::*;
-    let dp = doc.as_ptr() as *const v128;
-    let qp = query.as_ptr() as *const v128;
-    // SAFETY: `[u64; 8]` is 64 bytes; four `v128` loads per slice are in bounds.
-    unsafe {
-        let m0 = v128_andnot(v128_load(qp), v128_load(dp));
-        let m1 = v128_andnot(v128_load(qp.add(1)), v128_load(dp.add(1)));
-        let m2 = v128_andnot(v128_load(qp.add(2)), v128_load(dp.add(2)));
-        let m3 = v128_andnot(v128_load(qp.add(3)), v128_load(dp.add(3)));
-        !v128_any_true(v128_or(v128_or(m0, m1), v128_or(m2, m3)))
+    #[inline]
+    pub(super) fn contains(doc: &[u64; 8], q: &[u64; 8]) -> bool {
+        unsafe {
+            let (dp, qp, mut m) = (
+                doc.as_ptr() as *const v128,
+                q.as_ptr() as *const v128,
+                u64x2_splat(0),
+            );
+            for k in 0..4 {
+                m = v128_or(m, v128_andnot(v128_load(qp.add(k)), v128_load(dp.add(k))));
+            }
+            !v128_any_true(m)
+        }
     }
 }
-
-/// Filter `active` indices by 512-bit query disjunction with runtime SIMD dispatch
-/// and single-query register pinning hoisted outside the loop.
+/// Filter `active` indices by 512-bit query disjunction with runtime SIMD dispatch.
 #[inline]
-pub(crate) fn prune_active_sigs<'a, F>(
+pub(crate) fn prune_active_sigs<'a, F: Fn(u32) -> &'a [u64; 8]>(
     active: Vec<u32>,
     queries: &[JsonSig512],
     sig_at: F,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> &'a [u64; 8],
-{
+) -> (Vec<u32>, usize) {
     if queries.is_empty() {
         return (active, 0);
     }
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    if detect::avx512bw() {
-        // SAFETY: `avx512bw` implies `avx512f`.
-        return unsafe { prune_active_avx512(active, queries, sig_at) };
-    }
-    #[cfg(all(
-        any(target_arch = "x86_64", target_arch = "x86"),
-        target_feature = "sse2"
-    ))]
-    {
-        if detect::avx2() {
-            // SAFETY: `avx2` verified by runtime probe.
-            return unsafe { prune_active_avx2(active, queries, sig_at) };
-        }
-        if detect::sse4_1() {
-            // SAFETY: `sse4_1` verified by runtime probe.
-            return unsafe { prune_active_sse41(active, queries, sig_at) };
-        }
-    }
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    {
-        return prune_active_neon(active, queries, sig_at);
-    }
-    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-    {
-        return prune_active_wasm(active, queries, sig_at);
-    }
-    #[allow(unreachable_code)]
-    prune_active_scalar(active, queries, sig_at)
+    dispatch_ngram!(
+        x86::prune_avx512(active, queries, sig_at),
+        x86::prune_avx2(active, queries, sig_at),
+        x86::prune_sse41(active, queries, sig_at),
+        filter_active(active, &sig_at, |doc| *doc == [0; 8]
+            || queries.iter().any(|q| neon_n::contains(doc, &q.w))),
+        filter_active(active, &sig_at, |doc| *doc == [0; 8]
+            || queries.iter().any(|q| wasm_n::contains(doc, &q.w))),
+        filter_active(active, &sig_at, |doc| *doc == [0; 8]
+            || queries
+                .iter()
+                .any(|q| (0..8).all(|k| (doc[k] & q.w[k]) == q.w[k])))
+    )
 }
-
-#[allow(dead_code)]
-fn prune_active_scalar<'a, F>(
-    active: Vec<u32>,
-    queries: &[JsonSig512],
-    sig_at: F,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> &'a [u64; 8],
-{
-    let mut pruned = 0usize;
-    let mut out = Vec::with_capacity(active.len());
-    if queries.len() == 1 {
-        let q = &queries[0].w;
-        for i in active {
-            let doc = sig_at(i);
-            if *doc == [0; 8] || (0..8).all(|k| (doc[k] & q[k]) == q[k]) {
-                out.push(i);
-            } else {
-                pruned += 1;
-            }
-        }
-    } else {
-        for i in active {
-            let doc = sig_at(i);
-            if *doc == [0; 8]
-                || queries
-                    .iter()
-                    .any(|q| (0..8).all(|k| (doc[k] & q.w[k]) == q.w[k]))
-            {
-                out.push(i);
-            } else {
-                pruned += 1;
-            }
-        }
-    }
-    (out, pruned)
-}
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f")]
-unsafe fn prune_active_avx512<'a, F>(
-    active: Vec<u32>,
-    queries: &[JsonSig512],
-    sig_at: F,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> &'a [u64; 8],
-{
-    use core::arch::x86_64::*;
-    let mut pruned = 0usize;
-    let mut out = Vec::with_capacity(active.len());
-    // SAFETY: AVX-512F enabled; 64-byte `[u64; 8]` loads are in bounds.
-    unsafe {
-        if queries.len() == 1 {
-            let b = _mm512_loadu_si512(queries[0].w.as_ptr() as *const __m512i);
-            for i in active {
-                let doc = sig_at(i);
-                let a = _mm512_loadu_si512(doc.as_ptr() as *const __m512i);
-                let missing = _mm512_andnot_si512(a, b);
-                if _mm512_test_epi64_mask(missing, missing) == 0
-                    || _mm512_test_epi64_mask(a, a) == 0
-                {
-                    out.push(i);
-                } else {
-                    pruned += 1;
-                }
-            }
-        } else {
-            for i in active {
-                let doc = sig_at(i);
-                let a = _mm512_loadu_si512(doc.as_ptr() as *const __m512i);
-                let keep = _mm512_test_epi64_mask(a, a) == 0
-                    || queries.iter().any(|q| {
-                        let b = _mm512_loadu_si512(q.w.as_ptr() as *const __m512i);
-                        let missing = _mm512_andnot_si512(a, b);
-                        _mm512_test_epi64_mask(missing, missing) == 0
-                    });
-                if keep {
-                    out.push(i);
-                } else {
-                    pruned += 1;
-                }
-            }
-        }
-    }
-    (out, pruned)
-}
-
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse2"
-))]
-#[target_feature(enable = "avx2")]
-unsafe fn prune_active_avx2<'a, F>(
-    active: Vec<u32>,
-    queries: &[JsonSig512],
-    sig_at: F,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> &'a [u64; 8],
-{
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-    let mut pruned = 0usize;
-    let mut out = Vec::with_capacity(active.len());
-    // SAFETY: AVX2 enabled; `[u64; 8]` loads are in bounds.
-    unsafe {
-        if queries.len() == 1 {
-            let b0 = _mm256_loadu_si256(queries[0].w.as_ptr() as *const __m256i);
-            let b1 = _mm256_loadu_si256(queries[0].w.as_ptr().add(4) as *const __m256i);
-            for i in active {
-                let doc = sig_at(i);
-                let a0 = _mm256_loadu_si256(doc.as_ptr() as *const __m256i);
-                let a1 = _mm256_loadu_si256(doc.as_ptr().add(4) as *const __m256i);
-                let missing =
-                    _mm256_or_si256(_mm256_andnot_si256(a0, b0), _mm256_andnot_si256(a1, b1));
-                if _mm256_testz_si256(missing, missing) == 1
-                    || _mm256_testz_si256(_mm256_or_si256(a0, a1), _mm256_or_si256(a0, a1)) == 1
-                {
-                    out.push(i);
-                } else {
-                    pruned += 1;
-                }
-            }
-        } else {
-            for i in active {
-                let doc = sig_at(i);
-                let keep = *doc == [0; 8] || queries.iter().any(|q| contains_avx2(doc, &q.w));
-                if keep {
-                    out.push(i);
-                } else {
-                    pruned += 1;
-                }
-            }
-        }
-    }
-    (out, pruned)
-}
-
-#[cfg(all(
-    any(target_arch = "x86_64", target_arch = "x86"),
-    target_feature = "sse2"
-))]
-#[target_feature(enable = "sse4.1")]
-unsafe fn prune_active_sse41<'a, F>(
-    active: Vec<u32>,
-    queries: &[JsonSig512],
-    sig_at: F,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> &'a [u64; 8],
-{
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::*;
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::*;
-    let mut pruned = 0usize;
-    let mut out = Vec::with_capacity(active.len());
-    // SAFETY: SSE4.1 enabled; `[u64; 8]` loads are in bounds.
-    unsafe {
-        if queries.len() == 1 {
-            let qp = queries[0].w.as_ptr() as *const __m128i;
-            let b0 = _mm_loadu_si128(qp);
-            let b1 = _mm_loadu_si128(qp.add(1));
-            let b2 = _mm_loadu_si128(qp.add(2));
-            let b3 = _mm_loadu_si128(qp.add(3));
-            for i in active {
-                let doc = sig_at(i);
-                let dp = doc.as_ptr() as *const __m128i;
-                let a0 = _mm_loadu_si128(dp);
-                let a1 = _mm_loadu_si128(dp.add(1));
-                let a2 = _mm_loadu_si128(dp.add(2));
-                let a3 = _mm_loadu_si128(dp.add(3));
-                let missing = _mm_or_si128(
-                    _mm_or_si128(_mm_andnot_si128(a0, b0), _mm_andnot_si128(a1, b1)),
-                    _mm_or_si128(_mm_andnot_si128(a2, b2), _mm_andnot_si128(a3, b3)),
-                );
-                let any_a = _mm_or_si128(_mm_or_si128(a0, a1), _mm_or_si128(a2, a3));
-                if _mm_testz_si128(missing, missing) == 1 || _mm_testz_si128(any_a, any_a) == 1 {
-                    out.push(i);
-                } else {
-                    pruned += 1;
-                }
-            }
-        } else {
-            for i in active {
-                let doc = sig_at(i);
-                let keep = *doc == [0; 8] || queries.iter().any(|q| contains_sse41(doc, &q.w));
-                if keep {
-                    out.push(i);
-                } else {
-                    pruned += 1;
-                }
-            }
-        }
-    }
-    (out, pruned)
-}
-
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-fn prune_active_neon<'a, F>(
-    active: Vec<u32>,
-    queries: &[JsonSig512],
-    sig_at: F,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> &'a [u64; 8],
-{
-    let mut pruned = 0usize;
-    let mut out = Vec::with_capacity(active.len());
-    for i in active {
-        let doc = sig_at(i);
-        if *doc == [0; 8] || queries.iter().any(|q| contains_neon(doc, &q.w)) {
-            out.push(i);
-        } else {
-            pruned += 1;
-        }
-    }
-    (out, pruned)
-}
-
-#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-fn prune_active_wasm<'a, F>(
-    active: Vec<u32>,
-    queries: &[JsonSig512],
-    sig_at: F,
-) -> (Vec<u32>, usize)
-where
-    F: Fn(u32) -> &'a [u64; 8],
-{
-    let mut pruned = 0usize;
-    let mut out = Vec::with_capacity(active.len());
-    for i in active {
-        let doc = sig_at(i);
-        if *doc == [0; 8] || queries.iter().any(|q| contains_wasm(doc, &q.w)) {
-            out.push(i);
-        } else {
-            pruned += 1;
-        }
-    }
-    (out, pruned)
-}
-
-#[inline(always)]
-fn hash_ngram_forward(gram: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in &gram[..4] {
-        let r = u64::from(RANK[b as usize]);
-        h ^= u64::from(b) ^ (r << 4);
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
-#[inline(always)]
-fn hash_ngram_reverse(gram: &[u8]) -> u64 {
-    let mut h = 0x9e37_79b9_7f4a_7c15u64;
-    for &b in gram[..4].iter().rev() {
-        let r = u64::from(RANK[b as usize]);
-        h ^= u64::from(b) ^ (r << 5);
-        h = h.rotate_left(11).wrapping_mul(0x517c_c1b7_2722_0a95);
-    }
-    h
-}
-
-#[inline(always)]
-fn hash_ngram_forward4(g: [u8; 4], r: [u32; 4]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    h ^= u64::from(g[0]) ^ (u64::from(r[0]) << 4);
-    h = h.wrapping_mul(0x0100_0000_01b3);
-    h ^= u64::from(g[1]) ^ (u64::from(r[1]) << 4);
-    h = h.wrapping_mul(0x0100_0000_01b3);
-    h ^= u64::from(g[2]) ^ (u64::from(r[2]) << 4);
-    h = h.wrapping_mul(0x0100_0000_01b3);
-    h ^= u64::from(g[3]) ^ (u64::from(r[3]) << 4);
-    h.wrapping_mul(0x0100_0000_01b3)
-}
-
-#[inline(always)]
-fn hash_ngram_reverse4(g: [u8; 4], r: [u32; 4]) -> u64 {
-    let mut h = 0x9e37_79b9_7f4a_7c15u64;
-    h ^= u64::from(g[3]) ^ (u64::from(r[3]) << 5);
-    h = h.rotate_left(11).wrapping_mul(0x517c_c1b7_2722_0a95);
-    h ^= u64::from(g[2]) ^ (u64::from(r[2]) << 5);
-    h = h.rotate_left(11).wrapping_mul(0x517c_c1b7_2722_0a95);
-    h ^= u64::from(g[1]) ^ (u64::from(r[1]) << 5);
-    h = h.rotate_left(11).wrapping_mul(0x517c_c1b7_2722_0a95);
-    h ^= u64::from(g[0]) ^ (u64::from(r[0]) << 5);
-    h.rotate_left(11).wrapping_mul(0x517c_c1b7_2722_0a95)
-}
-
-/// Build a 512-bit signature over raw JSON document bytes.
-///
-/// Signatures hash raw UTF-8 4-byte windows without whitespace normalization or
-/// JSON escape decoding; pair with canonical compact JSON (or `NibblePrefilter`
-/// / `Ondemand` / `Tape` verification) when matching structured payloads.
-#[must_use]
-pub fn build_sig512(bytes: &[u8]) -> JsonSig512 {
-    let mut sig = JsonSig512::default();
+/// Fused 512-bit signature and `(pure_ascii, no_escapes)` pass over raw JSON bytes.
+#[inline]
+pub(crate) fn build_sig512_with_flags(bytes: &[u8]) -> (JsonSig512, bool, bool) {
+    let (mut non_ascii, mut has_bs) = (0u8, false);
     if bytes.len() < 4 {
-        return sig;
+        for &b in bytes {
+            non_ascii |= b;
+            has_bs |= b == b'\\';
+        }
+        return (JsonSig512::default(), non_ascii < 0x80, !has_bs);
     }
     const THRESH32: u32 = NOISE_THRESHOLD_COST as u32;
-    let mut b0 = bytes[0];
-    let mut b1 = bytes[1];
-    let mut b2 = bytes[2];
-    let mut r0 = u32::from(RANK[b0 as usize]);
-    let mut r1 = u32::from(RANK[b1 as usize]);
+    let [mut b0, mut b1, mut b2] = [bytes[0], bytes[1], bytes[2]];
+    non_ascii |= b0 | b1 | b2;
+    has_bs |= b0 == b'\\' || b1 == b'\\' || b2 == b'\\';
     let mut r2 = u32::from(RANK[b2 as usize]);
-    let mut p01 = r0 * r1;
-    let mut p12 = r1 * r2;
-    let mut digit_mask = (u32::from(b0.is_ascii_digit()) << 2)
+    let (mut p01, mut p12) = (
+        u32::from(RANK[b0 as usize]) * u32::from(RANK[b1 as usize]),
+        u32::from(RANK[b1 as usize]) * r2,
+    );
+    let mut dmask = (u32::from(b0.is_ascii_digit()) << 2)
         | (u32::from(b1.is_ascii_digit()) << 1)
         | u32::from(b2.is_ascii_digit());
-
-    for &b3 in &bytes[3..] {
-        let r3 = u32::from(RANK[b3 as usize]);
-        let p23 = r2 * r3;
-        digit_mask = ((digit_mask << 1) | u32::from(b3.is_ascii_digit())) & 0xF;
-        // Max product is `255^4 = 4_228_250_625 <= u32::MAX`.
-        let cost = p01 * p23;
-        if cost <= THRESH32 {
-            let h1 = hash_ngram_forward4([b0, b1, b2, b3], [r0, r1, r2, r3]);
-            let h2 = hash_ngram_reverse4([b0, b1, b2, b3], [r0, r1, r2, r3]);
-            let base = if digit_mask != 0 { 4 } else { 0 };
-            let word_fwd = base + (((h1 >> 6) & 1) as usize);
-            let word_rev = base + 2 + (((h2 >> 6) & 1) as usize);
-            sig.w[word_fwd] |= 1u64 << (h1 & 63);
-            sig.w[word_rev] |= 1u64 << (h2 & 63);
+    let (mut nd_fwd, mut nd_rev, mut d_fwd, mut d_rev) = (0u128, 0u128, 0u128, 0u128);
+    let mut step = |b3: u8| {
+        non_ascii |= b3;
+        has_bs |= b3 == b'\\';
+        let (r3, p23) = (
+            u32::from(RANK[b3 as usize]),
+            r2 * u32::from(RANK[b3 as usize]),
+        );
+        dmask = ((dmask << 1) | u32::from(b3.is_ascii_digit())) & 0xF;
+        if p01 * p23 <= THRESH32 {
+            let (f, rv) = (
+                1u128 << fwd_bit4(b0, b1, b2, b3),
+                1u128 << rev_bit4(b0, b1, b2, b3),
+            );
+            if dmask != 0 {
+                d_fwd |= f;
+                d_rev |= rv;
+            } else {
+                nd_fwd |= f;
+                nd_rev |= rv;
+            }
         }
-        b0 = b1;
-        b1 = b2;
-        b2 = b3;
-        r0 = r1;
-        r1 = r2;
-        r2 = r3;
-        p01 = p12;
-        p12 = p23;
+        (b0, b1, b2, r2, p01, p12) = (b1, b2, b3, r3, p12, p23);
+    };
+    let (quads, tail) = bytes[3..].as_chunks::<4>();
+    for &[c0, c1, c2, c3] in quads {
+        [c0, c1, c2, c3].into_iter().for_each(&mut step);
     }
-    sig
+    tail.iter().copied().for_each(step);
+    let w = [
+        nd_fwd as u64,
+        (nd_fwd >> 64) as u64,
+        nd_rev as u64,
+        (nd_rev >> 64) as u64,
+        d_fwd as u64,
+        (d_fwd >> 64) as u64,
+        d_rev as u64,
+        (d_rev >> 64) as u64,
+    ];
+    (JsonSig512::from_words(w), non_ascii < 0x80, !has_bs)
 }
-
-/// Build a 512-bit query signature for a literal substring, or `None` if `< 4`
-/// bytes or all 4-grams are filtered as noise.
-///
-/// Matches raw UTF-8 bytes as written; whitespace variations (e.g. `"k" : "v"`)
-/// or `\uXXXX` escapes in input documents are not matched by a compact literal.
-#[must_use]
+pub fn build_sig512(bytes: &[u8]) -> JsonSig512 {
+    build_sig512_with_flags(bytes).0
+}
 pub fn build_query512(needle: &str) -> Option<JsonSig512> {
-    let bytes = needle.as_bytes();
-    if bytes.len() < 4 {
+    if needle.len() < 4 {
         return None;
     }
-    let mut sig = JsonSig512::default();
-    for w in bytes.windows(4) {
-        sig.insert_ngram(w);
-    }
-    if sig.is_zero() { None } else { Some(sig) }
+    let sig = build_sig512(needle.as_bytes());
+    (!sig.is_zero()).then_some(sig)
 }
-
-/// Build one 512-bit query signature per branch in `needles` for disjunction
-/// (`OR`) pruning.
-///
-/// Returns `None` if `needles` is empty or **any** branch yields `None` from
-/// [`build_query512`] (`< 4` bytes or pure-noise 4-grams), preserving zero false
-/// negatives across the union.
-#[must_use]
 pub fn build_query512_any(needles: &[&str]) -> Option<Vec<JsonSig512>> {
-    if needles.is_empty() {
-        return None;
-    }
-    let mut out = Vec::with_capacity(needles.len());
-    for needle in needles {
-        out.push(build_query512(needle)?);
-    }
-    Some(out)
+    (!needles.is_empty())
+        .then(|| needles.iter().map(|n| build_query512(n)).collect())
+        .flatten()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
     #[test]
     fn build_sig512_sliding_matches_reference_windows() {
-        let samples: [&[u8]; 6] = [
-            b"",
-            b"abc",
-            b"abcd",
-            br#"{"id":12345,"status":"error","msg":"disk timeout on nvme0"}"#,
-            b"    aaaaaaaaaa\xF0\x9F\x98\x80\xFF0123456789xyz",
-            &[0, 1, 2, 3, b'0', 255, 128, b'"', b':', b'{', b'}', 10, 13],
-        ];
-        for s in samples {
+        let mut buf = Vec::with_capacity(260);
+        for len in 0..=260usize {
+            buf.clear();
+            buf.extend((0..len).map(|i| {
+                match i {
+                    _ if i % 17 == 5 => b'\\',
+                    _ if i % 29 == 3 => 0x80 | ((i as u8) & 0x3F),
+                    _ => [b'"', b'0' + (i % 10) as u8, b':']
+                        .get(i % 7)
+                        .copied()
+                        .unwrap_or(b'a' + (i % 26) as u8),
+                }
+            }));
             let mut want = JsonSig512::default();
-            for w in s.windows(4) {
+            for w in buf.windows(4) {
                 want.insert_ngram(w);
             }
-            assert_eq!(build_sig512(s), want, "mismatch on len={}", s.len());
+            let exp = (want, buf.iter().all(|&b| b < 0x80), !buf.contains(&b'\\'));
+            assert_eq!(build_sig512_with_flags(&buf), exp, "len={len}");
+            assert_eq!(build_sig512(&buf), want);
         }
     }
-
     #[test]
     fn ngram_contains_agrees_across_simd_paths() {
-        let doc = br#"{"service":"payments-v2","status":"error","latency":4200}"#;
-        let q_hit = build_query512(r#""status":"error""#).unwrap();
-        let q_miss = build_query512(r#""status":"unknown""#).unwrap();
-        let sig = build_sig512(doc);
-
-        assert!(sig.contains_query(&q_hit));
-        assert!(!sig.contains_query(&q_miss));
-
+        let (q_hit, q_miss) = (
+            build_query512(r#""status":"error""#).unwrap(),
+            build_query512(r#""status":"unknown""#).unwrap(),
+        );
+        let sig = build_sig512(br#"{"service":"payments-v2","status":"error","latency":4200}"#);
+        assert!(sig.contains_query(&q_hit) && !sig.contains_query(&q_miss));
         #[cfg(all(
             any(target_arch = "x86_64", target_arch = "x86"),
             target_feature = "sse2"
         ))]
         {
             if detect::avx2() {
-                assert!(unsafe { contains_avx2(&sig.w, &q_hit.w) });
-                assert!(!unsafe { contains_avx2(&sig.w, &q_miss.w) });
+                assert!(unsafe {
+                    x86::contains_avx2(&sig.w, &q_hit.w) && !x86::contains_avx2(&sig.w, &q_miss.w)
+                });
             }
             if detect::sse4_1() {
-                assert!(unsafe { contains_sse41(&sig.w, &q_hit.w) });
-                assert!(!unsafe { contains_sse41(&sig.w, &q_miss.w) });
+                assert!(unsafe {
+                    x86::contains_sse41(&sig.w, &q_hit.w) && !x86::contains_sse41(&sig.w, &q_miss.w)
+                });
             }
         }
     }
-
     #[test]
     fn build_query512_any_and_contains_any_preserve_zero_false_negatives() {
-        assert!(build_query512_any(&[]).is_none());
-        assert!(build_query512_any(&[r#""status":"error""#, "err"]).is_none());
-
+        assert!(
+            build_query512_any(&[]).is_none()
+                && build_query512_any(&[r#""status":"error""#, "err"]).is_none()
+        );
         let sigs = build_query512_any(&[r#""status":"error""#, r#""incident":"sev1""#]).unwrap();
-        assert_eq!(sigs.len(), 2);
-
         let d0 = build_sig512(br#"{"id":1,"status":"error"}"#);
         let d1 = build_sig512(br#"{"id":2,"incident":"sev1"}"#);
-        let d_miss = build_sig512(br#"{"id":3,"status":"ok","incident":"none"}"#);
-
-        assert!(d0.contains_any_query(&sigs));
-        assert!(d1.contains_any_query(&sigs));
-        assert!(!d_miss.contains_any_query(&sigs));
-
-        assert!(d_miss.contains_any_query(&[]));
-        assert!(JsonSig512::default().contains_any_query(&sigs));
+        let miss = build_sig512(br#"{"id":3,"status":"ok","incident":"none"}"#);
+        assert!(
+            sigs.len() == 2
+                && d0.contains_any_query(&sigs)
+                && d1.contains_any_query(&sigs)
+                && !miss.contains_any_query(&sigs)
+        );
+        assert!(miss.contains_any_query(&[]) && JsonSig512::default().contains_any_query(&sigs));
     }
 }

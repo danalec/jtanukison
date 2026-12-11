@@ -1,94 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! The CPU feature probe, by hand: CPUID and XGETBV, no `std`.
-//!
-//! **Why this module exists.** `std::arch::is_x86_feature_detected!` is the
-//! obvious way to ask "can this CPU run the AVX2 path?", and it is the wrong
-//! one for this crate twice over. It lives in `std`, and `jtanukison` is
-//! `no_std` + `alloc`; and it is a *question* asked on the hot path -- once
-//! per scan, per buffer -- where a question that costs a hundred cycles is a
-//! question worth caching.
-//!
-//! So the probe is written out: CPUID for the feature bits, XGETBV for the
-//! register state the operating system has to save, and one cached byte per
-//! feature so the question is asked once per process. The answer cannot
-//! change while the process runs -- a CPU does not grow a feature -- so the
-//! two threads that race to compute it compute the same value.
-//!
-//! **What each answer means.** A feature bit alone is not a permission to
-//! run the instruction: on a kernel that does not save the register state the
-//! instruction traps, so the OS support is part of the answer.
-//!
-//! * `avx2()` -- `CPUID.(EAX=7, ECX=0):EBX[5]`, plus the AVX bit
-//!   (`CPUID.(EAX=1):ECX[28]`), the OSXSAVE bit (`CPUID.(EAX=1):ECX[27]`),
-//!   and `XCR0[2:1] == 0b11`: the OS has to save the YMM state.
-//! * `avx512bw()` -- `CPUID.(EAX=7, ECX=0):EBX[30]`, plus `EBX[16]`
-//!   (AVX512F, which AVX512BW implies), the same AVX and OSXSAVE pair, and
-//!   `XCR0[7:5] == 0b111` on top of `XCR0[2:1] == 0b11`: the opmask, the ZMM
-//!   high halves and the sixteen ZMM registers are three more register
-//!   states the OS has to save.
-//! * `pclmulqdq()` -- `CPUID.(EAX=1):ECX[1]`. No register state: the
-//!   instruction writes the XMM registers, which the OS has always saved.
-//! * `sha()` -- `CPUID.(EAX=7, ECX=0):EBX[29]`. No register state either.
-//! * `sse4_1()` -- `CPUID.(EAX=1):ECX[19]`. No register state either.
-//!
-//! **What pins it.** The test at the bottom of this file compares every
-//! answer with the standard library's, on the machine the test runs on. The
-//! probe is not trusted because it was read out of the manual; it is trusted
-//! because the standard library agrees with it, and where the two could
-//! disagree the test says so. The JSON scanner carried a copy of this probe
-//! before this module existed, for the same reason, and two copies of one
-//! question are two answers waiting to drift.
-
+//! Runtime CPU feature probing via CPUID and XGETBV, cached in one atomic word (`no_std`).
 /// One of the three x86_64 CPU tiers for runtime target selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CpuTier {
-    /// Baseline x86_64-v1 / SSE4.2 fallback tier.
     Portable,
-    /// x86_64-v3 (`AVX2` + `BMI1`/`BMI2` + `FMA` + `LZCNT` + `POPCNT`).
     Avx2,
-    /// AMD Zen 4+ tier (`AVX-512` F/BW/VL/VBMI2 + `PCLMULQDQ` + x86_64-v3).
     Znver4,
 }
-
 impl CpuTier {
-    /// All [`CpuTier`] variants in ascending capability order.
     pub const ALL: [CpuTier; 3] = [CpuTier::Portable, CpuTier::Avx2, CpuTier::Znver4];
-
-    /// Canonical CLI/installer tier identifier (`"portable"`, `"avx2"`, or `"znver4"`).
-    #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            CpuTier::Portable => "portable",
-            CpuTier::Avx2 => "avx2",
-            CpuTier::Znver4 => "znver4",
+            Self::Portable => "portable",
+            Self::Avx2 => "avx2",
+            Self::Znver4 => "znver4",
         }
     }
-
-    /// Parse a case-insensitive tier word.
-    #[must_use]
     pub fn parse(word: &str) -> Option<CpuTier> {
-        CpuTier::ALL
+        Self::ALL
             .into_iter()
             .find(|&tier| word.eq_ignore_ascii_case(tier.name()))
     }
 }
-
 /// Decoded host CPU capabilities evaluated by [`decide_tier`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CpuProfile {
-    /// `true` when CPUID reports vendor `"AuthenticAMD"`.
     pub authentic_amd: bool,
-    /// Decoded CPUID family identifier.
     pub family: u32,
-    /// `true` when full x86_64-v3 (`AVX2`/`BMI1`/`BMI2`/`LZCNT`/`POPCNT`) + OS XMM/YMM state is available.
     pub v3: bool,
-    /// `true` when Zen 4+ `AVX-512` (`F/BW/VL/VBMI2` + OS ZMM/opmask state) is available.
     pub zen_avx512: bool,
 }
-
 /// Select the fastest x86_64 build tier safe to run for `cpu`.
-#[must_use]
 pub const fn decide_tier(cpu: CpuProfile) -> CpuTier {
     if !cpu.v3 {
         CpuTier::Portable
@@ -98,9 +41,7 @@ pub const fn decide_tier(cpu: CpuProfile) -> CpuTier {
         CpuTier::Avx2
     }
 }
-
 /// Probe host CPU vendor/family/ISA capabilities and OS XCR0 state.
-#[must_use]
 pub fn probe_profile() -> CpuProfile {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
@@ -111,434 +52,142 @@ pub fn probe_profile() -> CpuProfile {
         CpuProfile::default()
     }
 }
-
 /// Query the running CPU and return its optimal release tier.
-#[must_use]
 pub fn cpu_tier() -> CpuTier {
     decide_tier(probe_profile())
 }
-
-/// Whether this CPU can run the AVX2 path.
-#[must_use]
-pub fn avx2() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        x86::avx2_cached()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        false
-    }
+macro_rules! feature_fn {
+    ($(#[doc = $doc:expr] $vis:vis fn $name:ident($arch:meta) => $bit:ident;)*) => {$(
+        #[doc = $doc] #[inline]
+        $vis fn $name() -> bool {
+            #[cfg($arch)] { x86::has(x86::$bit) }
+            #[cfg(not($arch))] { false }
+        }
+    )*};
 }
-
-/// Whether this CPU can run the AVX-512 byte-and-word path.
-///
-/// The kernel that uses it wants the byte and word forms of the 512-bit
-/// operations, so `avx512bw` is the bit that decides -- not `avx512f`, which
-/// this one implies.
-#[must_use]
-pub fn avx512bw() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        x86::avx512bw_cached()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
+feature_fn! {
+    #[doc = "Whether this CPU can run the AVX2 path."] pub fn avx2(any(target_arch = "x86_64", target_arch = "x86")) => F_AVX2;
+    #[doc = "Whether this CPU can run the AVX-512 byte-and-word path."] pub fn avx512bw(target_arch = "x86_64") => F_AVX512BW;
+    #[doc = "Whether this CPU supports AVX-512 VBMI2 + BW + VL (with OS ZMM state)."] pub fn avx512vbmi2(target_arch = "x86_64") => F_AVX512VBMI2;
+    #[doc = "Whether this CPU can run the carry-less multiply."] pub fn pclmulqdq(any(target_arch = "x86_64", target_arch = "x86")) => F_PCLMULQDQ;
+    #[doc = "Whether this CPU can run the SHA-256 hardware path."] pub fn sha(any(target_arch = "x86_64", target_arch = "x86")) => F_SHA;
+    #[doc = "Whether this CPU supports SSSE3 (`CPUID.(EAX=1):ECX[9]`)."] pub fn ssse3(any(target_arch = "x86_64", target_arch = "x86")) => F_SSSE3;
+    #[doc = "Whether this CPU can run the SSE4.1 instructions."] pub fn sse4_1(any(target_arch = "x86_64", target_arch = "x86")) => F_SSE4_1;
+    #[doc = "Whether this CPU supports SSE4.2 (`CPUID.(EAX=1):ECX[20]`)."] pub fn sse4_2(any(target_arch = "x86_64", target_arch = "x86")) => F_SSE4_2;
+    #[doc = "Whether this CPU supports hardware `popcnt`, `bmi1`, `bmi2`, and `lzcnt`."] pub fn bmi2_popcnt(any(target_arch = "x86_64", target_arch = "x86")) => F_BMI2_POPCNT;
+    #[doc = "Internal: AVX-512F + BW + DQ + VL with OS ZMM state."] pub(crate) fn avx512dq_vl(target_arch = "x86_64") => F_AVX512DQ_VL;
 }
-
-/// Whether this CPU supports AVX-512 VBMI2 + BW + VL (with OS ZMM state).
-#[must_use]
-pub fn avx512vbmi2() -> bool {
-    #[cfg(target_arch = "x86_64")]
-    {
-        x86::avx512vbmi2_cached()
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        false
-    }
-}
-
 /// Whether this CPU can run the AVX-512 JSON scanner (`avx512vbmi2` + `pclmulqdq`).
-#[must_use]
 pub fn avx512_json() -> bool {
     avx512vbmi2() && pclmulqdq()
 }
-
-/// Whether this CPU can run the carry-less multiply.
-#[must_use]
-pub fn pclmulqdq() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        x86::pclmulqdq_cached()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        false
-    }
-}
-
-/// Whether this CPU can run the SHA-256 hardware path.
-///
-/// The SHA extensions -- the instructions that compress a 64-byte block in a
-/// handful of rounds instead of a loop -- are `CPUID.(EAX=7, ECX=0):EBX[29]`.
-/// They need no register state the OS has not always saved, so the bit is the
-/// whole answer.
-#[must_use]
-pub fn sha() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        x86::sha_cached()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        false
-    }
-}
-
-/// Whether this CPU supports SSSE3 (`CPUID.(EAX=1):ECX[9]`).
-#[must_use]
-pub fn ssse3() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        x86::ssse3_cached()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        false
-    }
-}
-
-/// Whether this CPU can run the SSE4.1 instructions.
-///
-/// `CPUID.(EAX=1):ECX[19]`. The SHA-256 kernel asks for these next to the SHA
-/// extensions, so the two are answered by the same probe and cached the same
-/// way.
-#[must_use]
-pub fn sse4_1() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        x86::sse4_1_cached()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        false
-    }
-}
-
-/// Whether this CPU supports SSE4.2 (`CPUID.(EAX=1):ECX[20]`).
-#[must_use]
-pub fn sse4_2() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        x86::sse4_2_cached()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        false
-    }
-}
-
 /// Whether this CPU supports the full SSE4.2 JSON kernel (`ssse3` + `sse4.1` + `sse4.2`).
-#[must_use]
 pub fn sse42_json() -> bool {
     ssse3() && sse4_1() && sse4_2()
 }
-
-/// Whether this CPU supports hardware `popcnt`, `bmi1`, `bmi2`, and `lzcnt`.
-#[must_use]
-pub fn bmi2_popcnt() -> bool {
-    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-    {
-        x86::bmi2_popcnt_cached()
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        false
-    }
-}
-
 #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86 {
-    #[cfg(target_arch = "x86")]
-    use core::arch::x86::{__cpuid, __cpuid_count, _xgetbv};
-    #[cfg(target_arch = "x86_64")]
-    use core::arch::x86_64::{__cpuid, __cpuid_count, _xgetbv};
-    use core::sync::atomic::{AtomicU8, Ordering};
-
-    /// The answer has not been computed yet.
-    const UNKNOWN: u8 = 0;
-    /// The CPU has the feature.
-    const YES: u8 = 1;
-    /// The CPU does not have the feature.
-    const NO: u8 = 2;
-
-    static AVX2: AtomicU8 = AtomicU8::new(UNKNOWN);
-    #[cfg(target_arch = "x86_64")]
-    static AVX512BW: AtomicU8 = AtomicU8::new(UNKNOWN);
-    #[cfg(target_arch = "x86_64")]
-    static AVX512VBMI2: AtomicU8 = AtomicU8::new(UNKNOWN);
-    static PCLMULQDQ: AtomicU8 = AtomicU8::new(UNKNOWN);
-    static SHA: AtomicU8 = AtomicU8::new(UNKNOWN);
-    static SSSE3: AtomicU8 = AtomicU8::new(UNKNOWN);
-    static SSE4_1: AtomicU8 = AtomicU8::new(UNKNOWN);
-    static SSE4_2: AtomicU8 = AtomicU8::new(UNKNOWN);
-    static BMI2_POPCNT: AtomicU8 = AtomicU8::new(UNKNOWN);
-
-    /// Read `XCR0`, the set of register states the OS saves on a context
-    /// switch.
-    ///
-    /// # Safety
-    ///
-    /// Requires XSAVE, which is what `CPUID.1:ECX[27]` (OSXSAVE) reports. The
-    /// caller must have established it.
+    use crate::x86_arch::{__cpuid, __cpuid_count, _xgetbv};
+    use core::sync::atomic::{AtomicU32, Ordering};
+    const INIT: u32 = 1 << 0;
+    pub(super) const F_AVX2: u32 = 1 << 1;
+    pub(super) const F_AVX512BW: u32 = 1 << 2;
+    pub(super) const F_AVX512VBMI2: u32 = 1 << 3;
+    pub(super) const F_PCLMULQDQ: u32 = 1 << 4;
+    pub(super) const F_SHA: u32 = 1 << 5;
+    pub(super) const F_SSSE3: u32 = 1 << 6;
+    pub(super) const F_SSE4_1: u32 = 1 << 7;
+    pub(super) const F_SSE4_2: u32 = 1 << 8;
+    pub(super) const F_BMI2_POPCNT: u32 = 1 << 9;
+    pub(super) const F_AVX512DQ_VL: u32 = 1 << 10;
+    static FEATURES: AtomicU32 = AtomicU32::new(0);
     #[target_feature(enable = "xsave")]
-    pub(super) unsafe fn xgetbv0() -> u64 {
-        // SAFETY: the target feature is this function's contract.
+    unsafe fn xgetbv0() -> u64 {
         unsafe { _xgetbv(0) }
     }
-
-    /// `CPUID.(EAX=1):ECX[1]`.
     #[allow(unused_unsafe)]
-    pub(super) fn pclmulqdq() -> bool {
-        // SAFETY: __cpuid is safe to call on x86/x86_64.
-        unsafe { __cpuid(1) }.ecx & (1 << 1) != 0
-    }
-
-    /// Maximum basic CPUID leaf supported by this CPU.
-    #[inline]
-    #[allow(unused_unsafe)]
-    fn max_basic_leaf() -> u32 {
-        unsafe { __cpuid(0) }.eax
-    }
-
-    /// `CPUID.(EAX=7, ECX=0):EBX[29]`: the SHA extensions.
-    #[allow(unused_unsafe)]
-    pub(super) fn sha() -> bool {
-        if max_basic_leaf() < 7 {
-            return false;
-        }
-        unsafe { __cpuid_count(7, 0) }.ebx & (1 << 29) != 0
-    }
-
-    /// `CPUID.(EAX=1):ECX[9]`: SSSE3.
-    #[allow(unused_unsafe)]
-    pub(super) fn ssse3() -> bool {
-        unsafe { __cpuid(1) }.ecx & (1 << 9) != 0
-    }
-
-    /// `CPUID.(EAX=1):ECX[19]`: SSE4.1.
-    #[allow(unused_unsafe)]
-    pub(super) fn sse4_1() -> bool {
-        unsafe { __cpuid(1) }.ecx & (1 << 19) != 0
-    }
-
-    /// `CPUID.(EAX=1):ECX[20]`: SSE4.2.
-    #[allow(unused_unsafe)]
-    pub(super) fn sse4_2() -> bool {
-        unsafe { __cpuid(1) }.ecx & (1 << 20) != 0
-    }
-
-    /// `CPUID.(EAX=7, ECX=0):EBX[5]`, plus the OS support an AVX2 instruction
-    /// needs on top of the CPU feature.
-    #[allow(unused_unsafe)]
-    pub(super) fn avx2() -> bool {
-        if max_basic_leaf() < 7 {
-            return false;
-        }
-        let leaf1 = unsafe { __cpuid(1) };
-        let osxsave = leaf1.ecx & (1 << 27) != 0;
-        let avx = leaf1.ecx & (1 << 28) != 0;
-        if !(unsafe { __cpuid_count(7, 0) }.ebx & (1 << 5) != 0 && osxsave && avx) {
-            return false;
-        }
-        // SAFETY: OSXSAVE was just read as set, which is the precondition of
-        // `xgetbv0` -- without it the instruction faults, and a CPU that sets
-        // it also supports XSAVE.
-        let xcr0 = unsafe { xgetbv0() };
-        (xcr0 & 0b110) == 0b110
-    }
-
-    /// `CPUID.(EAX=7, ECX=0):EBX[30]`, plus `EBX[16]` (AVX512F, which
-    /// AVX512BW implies), plus the OS support: the YMM state, and the three
-    /// ZMM states -- the opmask, the ZMM high halves and the sixteen ZMM
-    /// registers -- that an AVX-512 instruction adds on top of it.
-    #[cfg(target_arch = "x86_64")]
-    #[allow(unused_unsafe)]
-    pub(super) fn avx512bw() -> bool {
-        if max_basic_leaf() < 7 {
-            return false;
-        }
-        let leaf1 = unsafe { __cpuid(1) };
-        let osxsave = leaf1.ecx & (1 << 27) != 0;
-        let avx = leaf1.ecx & (1 << 28) != 0;
-        let leaf7 = unsafe { __cpuid_count(7, 0) }.ebx;
-        if !(leaf7 & (1 << 16) != 0 && leaf7 & (1 << 30) != 0 && osxsave && avx) {
-            return false;
-        }
-        // SAFETY: OSXSAVE was just read as set, which is the precondition of
-        // `xgetbv0` -- without it the instruction faults, and a CPU that sets
-        // it also supports XSAVE.
-        let xcr0 = unsafe { xgetbv0() };
-        // XCR0[2:1] is the YMM state, XCR0[7:5] the three ZMM states.
-        (xcr0 & 0b1110_0110) == 0b1110_0110
-    }
-
-    /// `CPUID` check for hardware `popcnt`, `bmi1`, `bmi2`, and `lzcnt`.
-    #[allow(unused_unsafe)]
-    pub(super) fn bmi2_popcnt() -> bool {
-        if max_basic_leaf() < 7 {
-            return false;
-        }
-        let leaf1 = unsafe { __cpuid(1) };
-        let popcnt = leaf1.ecx & (1 << 23) != 0;
-        let leaf7 = unsafe { __cpuid_count(7, 0) }.ebx;
-        let bmi1 = leaf7 & (1 << 3) != 0;
-        let bmi2 = leaf7 & (1 << 8) != 0;
-        let lzcnt = unsafe { __cpuid(0x8000_0000) }.eax >= 0x8000_0001
-            && unsafe { __cpuid(0x8000_0001) }.ecx & (1 << 5) != 0;
-        popcnt && bmi1 && bmi2 && lzcnt
-    }
-
-    /// `CPUID.(EAX=7, ECX=0):ECX[6]` (AVX512VBMI2) + `EBX[31]` (AVX512VL) +
-    /// hardware `popcnt` + `bmi1` + `bmi2` + `lzcnt` + `avx512bw()`.
-    #[cfg(target_arch = "x86_64")]
-    #[allow(unused_unsafe)]
-    pub(super) fn avx512vbmi2() -> bool {
-        if !avx512bw_cached() || !bmi2_popcnt_cached() {
-            return false;
-        }
-        let leaf7 = unsafe { __cpuid_count(7, 0) };
-        let avx512vl = leaf7.ebx & (1 << 31) != 0;
-        let vbmi2 = leaf7.ecx & (1 << 6) != 0;
-        avx512vl && vbmi2
-    }
-
-    /// The cached answer, computed once.
-    ///
-    /// The two threads that race here compute the same value -- the CPU does
-    /// not change its features while the process runs -- so the store that
-    /// loses the race stores the same byte the winner stored.
-    fn cached(slot: &AtomicU8, probe: fn() -> bool) -> bool {
-        match slot.load(Ordering::Relaxed) {
-            YES => true,
-            NO => false,
-            _ => {
-                let answer = probe();
-                slot.store(if answer { YES } else { NO }, Ordering::Relaxed);
-                answer
-            }
-        }
-    }
-
-    pub(super) fn avx2_cached() -> bool {
-        cached(&AVX2, avx2)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn avx512bw_cached() -> bool {
-        cached(&AVX512BW, avx512bw)
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    pub(super) fn avx512vbmi2_cached() -> bool {
-        cached(&AVX512VBMI2, avx512vbmi2)
-    }
-
-    pub(super) fn pclmulqdq_cached() -> bool {
-        cached(&PCLMULQDQ, pclmulqdq)
-    }
-
-    pub(super) fn sha_cached() -> bool {
-        cached(&SHA, sha)
-    }
-
-    pub(super) fn ssse3_cached() -> bool {
-        cached(&SSSE3, ssse3)
-    }
-
-    pub(super) fn sse4_1_cached() -> bool {
-        cached(&SSE4_1, sse4_1)
-    }
-
-    pub(super) fn sse4_2_cached() -> bool {
-        cached(&SSE4_2, sse4_2)
-    }
-
-    pub(super) fn bmi2_popcnt_cached() -> bool {
-        cached(&BMI2_POPCNT, bmi2_popcnt)
-    }
-
-    #[allow(unused_unsafe)]
-    pub(super) fn probe_profile() -> super::CpuProfile {
-        let vendor = unsafe { __cpuid(0) };
-        let authentic_amd =
-            vendor.ebx == 0x6874_7541 && vendor.edx == 0x6974_6e65 && vendor.ecx == 0x444d_4163;
-
-        let leaf1 = unsafe { __cpuid(1) };
-        let base_family = (leaf1.eax >> 8) & 0xF;
-        let family = if base_family == 0xF {
-            base_family + ((leaf1.eax >> 20) & 0xFF)
-        } else {
-            base_family
-        };
-
-        let osxsave = leaf1.ecx & (1 << 27) != 0;
-        let (ymm_saved, zmm_saved) = if osxsave {
-            let xcr0 = unsafe { xgetbv0() };
-            ((xcr0 & 0b110) == 0b110, (xcr0 & 0b1110_0110) == 0b1110_0110)
+    fn read_cpuid() -> (bool, u32, u32, u32, u32, u32, u32, bool, bool, bool) {
+        let v = unsafe { __cpuid(0) };
+        let amd = v.ebx == 0x6874_7541 && v.edx == 0x6974_6e65 && v.ecx == 0x444d_4163;
+        let l1 = unsafe { __cpuid(1) };
+        let (ymm, zmm) = if l1.ecx & (1 << 27) != 0 {
+            let x = unsafe { xgetbv0() };
+            ((x & 0b110) == 0b110, (x & 0b1110_0110) == 0b1110_0110)
         } else {
             (false, false)
         };
-
-        let lzcnt = unsafe { __cpuid(0x8000_0000) }.eax >= 0x8000_0001
-            && unsafe { __cpuid(0x8000_0001) }.ecx & (1 << 5) != 0;
-
-        let e1 = leaf1.ecx;
-        let (e7_eax, e7_ebx, e7_ecx) = if vendor.eax >= 7 {
+        let (e7_a, e7_b, e7_c) = if v.eax >= 7 {
             let r = unsafe { __cpuid_count(7, 0) };
             (r.eax, r.ebx, r.ecx)
         } else {
             (0, 0, 0)
         };
-        let v3 = e1 & (1 << 9) != 0       // SSSE3
-            && e1 & (1 << 19) != 0        // SSE4.1
-            && e1 & (1 << 20) != 0        // SSE4.2
-            && e1 & (1 << 23) != 0        // POPCNT
-            && e1 & (1 << 12) != 0        // FMA
-            && e1 & (1 << 22) != 0        // MOVBE
-            && e1 & (1 << 29) != 0        // F16C
-            && e1 & (1 << 26) != 0        // XSAVE
-            && e1 & (1 << 28) != 0        // AVX
-            && e7_ebx & (1 << 3) != 0     // BMI1
-            && e7_ebx & (1 << 5) != 0     // AVX2
-            && e7_ebx & (1 << 8) != 0     // BMI2
-            && lzcnt
-            && ymm_saved;
-
-        let e7s1_eax = if vendor.eax >= 7 && e7_eax >= 1 {
+        let e7s1_a = if v.eax >= 7 && e7_a >= 1 {
             unsafe { __cpuid_count(7, 1) }.eax
         } else {
             0
         };
-        let zen_avx512 = e7_ebx & (1 << 16) != 0    // AVX512F
-            && e7_ebx & (1 << 17) != 0    // AVX512DQ
-            && e7_ebx & (1 << 28) != 0    // AVX512CD
-            && e7_ebx & (1 << 30) != 0    // AVX512BW
-            && e7_ebx & (1 << 31) != 0    // AVX512VL
-            && e7_ecx & (1 << 1) != 0     // AVX512VBMI
-            && e7_ecx & (1 << 6) != 0     // AVX512VBMI2
-            && e7_ecx & (1 << 8) != 0     // GFNI
-            && e7_ecx & (1 << 9) != 0     // VAES
-            && e7_ecx & (1 << 10) != 0    // VPCLMULQDQ
-            && e7_ecx & (1 << 11) != 0    // AVX512VNNI
-            && e7_ecx & (1 << 12) != 0    // AVX512BITALG
-            && e7_ecx & (1 << 14) != 0    // AVX512VPOPCNTDQ
-            && e7s1_eax & (1 << 5) != 0   // AVX512BF16
-            && zmm_saved;
-
+        let lzcnt = unsafe { __cpuid(0x8000_0000) }.eax >= 0x8000_0001
+            && unsafe { __cpuid(0x8000_0001) }.ecx & (1 << 5) != 0;
+        (
+            amd, v.eax, l1.eax, l1.ecx, e7_b, e7_c, e7s1_a, lzcnt, ymm, zmm,
+        )
+    }
+    #[cold]
+    fn init_features() -> u32 {
+        let (_, max_leaf, _, e1, e7_b, e7_c, _, lzcnt, ymm, zmm) = read_cpuid();
+        let bit = |r: u32, b: u8| r & (1 << b) != 0;
+        let (avx, bmi2_pop) = (
+            bit(e1, 28),
+            bit(e1, 23) && bit(e7_b, 3) && bit(e7_b, 8) && lzcnt,
+        );
+        let zmm_ok = max_leaf >= 7 && avx && zmm && bit(e7_b, 16) && bit(e7_b, 30);
+        let mut bits = INIT;
+        for (cond, flag) in [
+            (bit(e1, 1), F_PCLMULQDQ),
+            (bit(e1, 9), F_SSSE3),
+            (bit(e1, 19), F_SSE4_1),
+            (bit(e1, 20), F_SSE4_2),
+            (max_leaf >= 7 && bit(e7_b, 29), F_SHA),
+            (max_leaf >= 7 && avx && ymm && bit(e7_b, 5), F_AVX2),
+            (max_leaf >= 7 && bmi2_pop, F_BMI2_POPCNT),
+            (zmm_ok, F_AVX512BW),
+            (
+                zmm_ok && bmi2_pop && bit(e7_b, 31) && bit(e7_c, 6),
+                F_AVX512VBMI2,
+            ),
+            (zmm_ok && bit(e7_b, 17) && bit(e7_b, 31), F_AVX512DQ_VL),
+        ] {
+            if cond {
+                bits |= flag;
+            }
+        }
+        FEATURES.store(bits, Ordering::Relaxed);
+        bits
+    }
+    #[inline(always)]
+    pub(super) fn has(bit: u32) -> bool {
+        let mut f = FEATURES.load(Ordering::Relaxed);
+        if (f & INIT) == 0 {
+            f = init_features();
+        }
+        (f & bit) != 0
+    }
+    pub(super) fn probe_profile() -> super::CpuProfile {
+        let (authentic_amd, _, l1_eax, e1, e7_b, e7_c, e7s1_a, lzcnt, ymm, zmm) = read_cpuid();
+        let bf = (l1_eax >> 8) & 0xF;
+        let family = if bf == 0xF {
+            bf + ((l1_eax >> 20) & 0xFF)
+        } else {
+            bf
+        };
+        let all = |r: u32, bs: &[u8]| bs.iter().all(|&b| r & (1 << b) != 0);
+        let v3 =
+            all(e1, &[9, 19, 20, 23, 12, 22, 29, 26, 28]) && all(e7_b, &[3, 5, 8]) && lzcnt && ymm;
+        let zen_avx512 = all(e7_b, &[16, 17, 28, 30, 31])
+            && all(e7_c, &[1, 6, 8, 9, 10, 11, 12, 14])
+            && (e7s1_a & (1 << 5) != 0)
+            && zmm;
         super::CpuProfile {
             authentic_amd,
             family,
@@ -547,149 +196,93 @@ mod x86 {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
-    /// The probe and the standard library have to agree, on the machine the
-    /// test runs on.
-    ///
-    /// The standard library's macro is the answer this crate is measured
-    /// against: the two are asked the same question about the same CPU, and
-    /// a build that takes the vector path where the other does not is a
-    /// build whose answers are not comparable. The probe is not trusted
-    /// because it was read out of the manual; it is trusted because the
-    /// standard library agrees with it.
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     #[test]
     fn the_probe_agrees_with_the_standard_library() {
-        assert_eq!(super::avx2(), std::is_x86_feature_detected!("avx2"));
+        use std::is_x86_feature_detected as d;
+        assert_eq!(super::avx2(), d!("avx2"));
         #[cfg(target_arch = "x86_64")]
         {
-            assert_eq!(super::avx512bw(), std::is_x86_feature_detected!("avx512bw"));
+            assert_eq!(super::avx512bw(), d!("avx512bw"));
             assert_eq!(
                 super::avx512vbmi2(),
-                std::is_x86_feature_detected!("avx512vbmi2")
-                    && std::is_x86_feature_detected!("avx512bw")
-                    && std::is_x86_feature_detected!("avx512vl")
+                d!("avx512vbmi2") && d!("avx512bw") && d!("avx512vl")
+            );
+            assert_eq!(
+                super::avx512dq_vl(),
+                d!("avx512dq") && d!("avx512bw") && d!("avx512vl")
             );
         }
-        assert_eq!(
-            super::pclmulqdq(),
-            std::is_x86_feature_detected!("pclmulqdq")
-        );
-        assert_eq!(super::sha(), std::is_x86_feature_detected!("sha"));
-        assert_eq!(super::ssse3(), std::is_x86_feature_detected!("ssse3"));
-        assert_eq!(super::sse4_1(), std::is_x86_feature_detected!("sse4.1"));
-        assert_eq!(super::sse4_2(), std::is_x86_feature_detected!("sse4.2"));
+        assert_eq!(super::pclmulqdq(), d!("pclmulqdq"));
+        assert_eq!(super::sha(), d!("sha"));
+        assert_eq!(super::ssse3(), d!("ssse3"));
+        assert_eq!(super::sse4_1(), d!("sse4.1"));
+        assert_eq!(super::sse4_2(), d!("sse4.2"));
     }
-
-    /// The same question on a machine that has no x86 in it.
-    ///
-    /// The standard library has no macro to ask on this architecture, so
-    /// there is no second answer to compare with -- and the answer the probe
-    /// has to give is the only one there is. The test is here rather than
-    /// skipped because a probe that answered "yes" here would send the
-    /// searcher into an x86 kernel that does not exist on this machine.
     #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
     #[test]
     fn the_probe_agrees_with_the_standard_library() {
-        assert!(!super::avx2());
-        assert!(!super::avx512bw());
-        assert!(!super::avx512vbmi2());
-        assert!(!super::avx512_json());
-        assert!(!super::pclmulqdq());
-        assert!(!super::sha());
-        assert!(!super::ssse3());
-        assert!(!super::sse4_1());
-        assert!(!super::sse4_2());
-        assert!(!super::sse42_json());
+        #[rustfmt::skip]
+        let fns: [fn() -> bool; 10] = [super::avx2, super::avx512bw, super::avx512vbmi2, super::avx512_json, super::pclmulqdq, super::sha, super::ssse3, super::sse4_1, super::sse4_2, super::sse42_json];
+        for f in fns {
+            assert!(!f());
+        }
     }
-
-    /// The cache answers the same thing twice.
-    ///
-    /// The probe is asked once per process and then read from a byte; a
-    /// cache that could answer differently the second time would make the
-    /// dispatch depend on how many times it had run.
     #[test]
     fn the_cached_answer_is_the_same_every_time() {
-        let first = super::avx2();
-        for _ in 0..8 {
-            assert_eq!(super::avx2(), first);
-        }
-        let first = super::avx512bw();
-        for _ in 0..8 {
-            assert_eq!(super::avx512bw(), first);
-        }
-        let first = super::sha();
-        for _ in 0..8 {
-            assert_eq!(super::sha(), first);
-        }
-        let first = super::ssse3();
-        for _ in 0..8 {
-            assert_eq!(super::ssse3(), first);
-        }
-        let first = super::sse4_1();
-        for _ in 0..8 {
-            assert_eq!(super::sse4_1(), first);
-        }
-        let first = super::sse4_2();
-        for _ in 0..8 {
-            assert_eq!(super::sse4_2(), first);
+        #[rustfmt::skip]
+        let fns: [fn() -> bool; 6] = [super::avx2, super::avx512bw, super::sha, super::ssse3, super::sse4_1, super::sse4_2];
+        for f in fns {
+            let first = f();
+            for _ in 0..8 {
+                assert_eq!(f(), first);
+            }
         }
     }
-
     #[test]
     fn decide_tier_selects_znver4_avx2_or_portable() {
         use super::{CpuProfile, CpuTier, decide_tier};
-
+        for (authentic_amd, family, v3, zen_avx512, want) in [
+            (true, 0x19, true, true, CpuTier::Znver4),
+            (false, 0x06, true, true, CpuTier::Avx2),
+            (true, 0x19, false, true, CpuTier::Portable),
+        ] {
+            assert_eq!(
+                decide_tier(CpuProfile {
+                    authentic_amd,
+                    family,
+                    v3,
+                    zen_avx512
+                }),
+                want
+            );
+        }
         assert_eq!(
-            decide_tier(CpuProfile {
-                authentic_amd: true,
-                family: 0x19,
-                v3: true,
-                zen_avx512: true,
-            }),
-            CpuTier::Znver4
+            (CpuTier::parse("ZnVeR4"), CpuTier::parse("unknown")),
+            (Some(CpuTier::Znver4), None)
         );
-        assert_eq!(
-            decide_tier(CpuProfile {
-                authentic_amd: false,
-                family: 0x06,
-                v3: true,
-                zen_avx512: true,
-            }),
-            CpuTier::Avx2
-        );
-        assert_eq!(
-            decide_tier(CpuProfile {
-                authentic_amd: true,
-                family: 0x19,
-                v3: false,
-                zen_avx512: true,
-            }),
-            CpuTier::Portable
-        );
-        assert_eq!(CpuTier::parse("ZnVeR4"), Some(CpuTier::Znver4));
-        assert_eq!(CpuTier::parse("unknown"), None);
     }
-
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn probe_profile_v3_agrees_with_std() {
-        let p = super::probe_profile();
-        let std_v3 = std::is_x86_feature_detected!("ssse3")
-            && std::is_x86_feature_detected!("sse4.1")
-            && std::is_x86_feature_detected!("sse4.2")
-            && std::is_x86_feature_detected!("popcnt")
-            && std::is_x86_feature_detected!("fma")
-            && std::is_x86_feature_detected!("movbe")
-            && std::is_x86_feature_detected!("f16c")
-            && std::is_x86_feature_detected!("xsave")
-            && std::is_x86_feature_detected!("avx")
-            && std::is_x86_feature_detected!("bmi1")
-            && std::is_x86_feature_detected!("avx2")
-            && std::is_x86_feature_detected!("bmi2")
-            && std::is_x86_feature_detected!("lzcnt");
-        assert_eq!(p.v3, std_v3);
+        use std::is_x86_feature_detected as d;
+        assert_eq!(
+            super::probe_profile().v3,
+            d!("ssse3")
+                && d!("sse4.1")
+                && d!("sse4.2")
+                && d!("popcnt")
+                && d!("fma")
+                && d!("movbe")
+                && d!("f16c")
+                && d!("xsave")
+                && d!("avx")
+                && d!("bmi1")
+                && d!("avx2")
+                && d!("bmi2")
+                && d!("lzcnt")
+        );
     }
 }

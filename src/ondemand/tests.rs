@@ -1,318 +1,157 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! Differential oracle: the lazy walk against the Arena parser.
-//!
-//! The two walks share the Stage-1 scanner and nothing else. This
-//! suite holds them against each other on the axes the consumers can
-//! observe: which documents are JSON at all (reject parity), what a
-//! lookup returns (value parity, including duplicate-key semantics),
-//! what order an object's keys come out in (the intern-rank order the
-//! `BTreeMap` produces), and what the serialiser emits (byte parity).
-//! A disagreement here is exactly the class of bug a lazy parser
-//! ships silently.
-
-use alloc::format;
-use alloc::string::{String, ToString};
-use alloc::vec::Vec;
-
-use super::Ondemand;
+//! Differential oracle tests: Ondemand / LazyOndemand parity against Arena.
+use super::{KeyChoker, LazyOndemand, Ondemand};
+use crate::ParserScratch;
 use crate::parser::{parse, to_string};
 use crate::value::Value as ArenaValue;
-
-// ---------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------
-
-/// Full lazy walk: root consumed, everything validated, trailing
-/// content checked. Returns Err exactly when the walk rejects.
+use alloc::{
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
 fn lazy_accepts(doc: &str) -> bool {
-    let Ok(mut od) = Ondemand::new(doc) else {
-        return false;
-    };
-    let Ok(root) = od.root() else {
-        return false;
-    };
-    if root.skip().is_err() {
-        return false;
-    }
-    od.finish().is_ok()
+    Ondemand::new(doc)
+        .is_ok_and(|mut od| od.root().is_ok_and(|r| r.skip().is_ok()) && od.finish().is_ok())
 }
-
-fn arena_accepts(doc: &str) -> bool {
-    parse(doc).is_ok()
-}
-
-/// The object's keys in Arena iteration order (intern-rank).
 fn arena_keys_in_order(doc: &str) -> Vec<String> {
-    let arena = parse(doc).expect("arena parses");
-    let root = arena.root();
-    let ArenaValue::Object(idx) = root else {
-        panic!("root is not an object");
+    let arena = parse(doc).unwrap();
+    let ArenaValue::Object(idx) = arena.root() else {
+        panic!("not object")
     };
     arena
         .object_iter(idx)
         .map(|(k, _)| arena.get_string(k).to_string())
         .collect()
 }
-
-/// The object's keys as the lazy walk sees them, deduped last-wins and
-/// sorted by first-appearance rank -- the order an adapter must emit
-/// to byte-match the Arena parser.
 fn lazy_keys_in_arena_order(doc: &str) -> Vec<String> {
-    let mut od = Ondemand::new(doc).expect("lazy opens");
-    let mut collected: Vec<String> = Vec::new();
+    let mut od = Ondemand::new(doc).unwrap();
+    let mut collected = Vec::<String>::new();
     od.root()
-        .expect("root")
+        .unwrap()
         .object_entries(|k, v| {
             v.skip()?;
             let name = k.into_owned();
-            if let Some(slot) = collected.iter_mut().find(|e| **e == name) {
-                *slot = name;
-            } else {
+            if !collected.contains(&name) {
                 collected.push(name);
             }
             Ok(true)
         })
-        .expect("entries");
-    let keys: Vec<&str> = collected.iter().map(|s| s.as_str()).collect();
+        .unwrap();
+    let keys: Vec<&str> = collected.iter().map(String::as_str).collect();
     let ranks = od.first_string_positions(&keys);
     let mut order: Vec<usize> = (0..collected.len()).collect();
     order.sort_by_key(|&i| ranks[i]);
     order.into_iter().map(|i| collected[i].clone()).collect()
 }
-
 fn lazy_compact(doc: &str) -> String {
-    let mut od = Ondemand::new(doc).expect("lazy opens");
-    let s = od
-        .root()
-        .expect("root")
-        .to_compact_string()
-        .expect("compact");
-    od.finish().expect("no trailing");
+    let mut od = Ondemand::new(doc).unwrap();
+    let s = od.root().unwrap().to_compact_string().unwrap();
+    od.finish().unwrap();
     s
 }
-
-/// The lazy lookup of `key` serialised, for comparison against the
-/// Arena's `object_get` + `to_string`. `None` = key absent.
 fn lazy_find_compact(doc: &str, key: &str) -> Option<String> {
-    let mut od = Ondemand::new(doc).expect("lazy opens");
-    let mut out: Option<String> = None;
+    let mut od = Ondemand::new(doc).unwrap();
+    let mut out = None;
     let found = od
         .root()
-        .expect("root")
+        .unwrap()
         .find_key(key, |v| {
             out = Some(v.to_compact_string()?);
             Ok(())
         })
-        .expect("find");
+        .unwrap();
     found.then_some(out).flatten()
 }
-
-fn arena_find_compact(doc: &str, key: &str) -> Option<String> {
-    let arena = parse(doc).expect("arena parses");
-    let v = arena.root().get(&arena, key)?;
-    Some(to_string(v, &arena))
-}
-
-// ---------------------------------------------------------------------
-// Reject parity: which documents are JSON at all
-// ---------------------------------------------------------------------
-
 #[test]
 fn the_two_walks_reject_the_same_documents() {
-    let bad: &[&str] = &[
-        "",
-        "   ",
-        "{",
-        "[",
-        "{\"a\"",
-        "{\"a\":}",
-        "{\"a\" 1}",
-        "{\"a\": 1 \"b\": 2}",
-        "{\"a\": 1,}",
-        "[1,]",
-        "[1 2]",
-        "[1,,2]",
-        "\"unterminated",
-        "{\"a\": \"bad \\q escape\"}",
-        "{\"a\": \"dangling \\",
-        "{\"a\": \"\\u12\"}",
-        "{\"a\": \"\\uD800\"}",
-        "{\"a\": \"\\uD800x\"}",
-        "{\"a\": \"\\uDC00\"}",
-        "{\"a\": 01}",
-        "{\"a\": 1.}",
-        "{\"a\": .1}",
-        "{\"a\": +1}",
-        "{\"a\": 1e}",
-        "{\"a\": True}",
-        "{\"a\": Null}",
-        "{\"a\": tru}",
-        "{\"a\": nul}",
-        "{\"a\": nulll}",
-        "tru",
-        "nulll",
-        "{} {}",
-        "[] []",
-        "12 34",
-        "\"ok\" \"extra\"",
-        "01",
-        "1.",
+    #[rustfmt::skip]
+    const BAD: &[&str] = &[
+        "", "   ", "{", "[", "{\"a\"", "{\"a\":}", "{\"a\" 1}", "{\"a\": 1 \"b\": 2}",
+        "{\"a\": 1,}", "[1,]", "[1 2]", "[1,,2]", "\"unterminated", "{\"a\": \"bad \\q escape\"}",
+        "{\"a\": \"dangling \\", "{\"a\": \"\\u12\"}", "{\"a\": \"\\uD800\"}", "{\"a\": \"\\uD800x\"}",
+        "{\"a\": \"\\uDC00\"}", "{\"a\": 01}", "{\"a\": 1.}", "{\"a\": .1}", "{\"a\": +1}",
+        "{\"a\": 1e}", "{\"a\": True}", "{\"a\": Null}", "{\"a\": tru}", "{\"a\": nul}",
+        "{\"a\": nulll}", "tru", "nulll", "{} {}", "[] []", "12 34", "\"ok\" \"extra\"", "01", "1.", "1e999",
     ];
-    for doc in bad {
-        assert!(!arena_accepts(doc), "arena accepted {doc:?}");
-        assert!(!lazy_accepts(doc), "lazy accepted {doc:?}");
+    for doc in BAD {
+        assert!(!parse(doc).is_ok() && !lazy_accepts(doc), "{doc:?}");
     }
-
-    // A literal that overflows to infinity is out of range for both.
-    assert!(!arena_accepts("1e999"));
-    assert!(!lazy_accepts("1e999"));
-
-    let good: &[&str] = &[
-        "null",
-        "true",
-        "false",
-        "0",
-        "-0",
-        "-0.0",
-        "[]",
-        "{}",
-        "  {\"a\": [1, 2, {\"b\": \"c\"}]}  ",
-        "{\"\\u0041\": \"\\ud83d\\ude00\"}",
-        "[[[[[[[[[[1]]]]]]]]]]",
+    #[rustfmt::skip]
+    const GOOD: &[&str] = &[
+        "null", "true", "false", "0", "-0", "-0.0", "[]", "{}",
+        "  {\"a\": [1, 2, {\"b\": \"c\"}]}  ", "{\"\\u0041\": \"\\ud83d\\ude00\"}", "[[[[[[[[[[1]]]]]]]]]]",
     ];
-    for doc in good {
-        assert_eq!(
-            arena_accepts(doc),
-            lazy_accepts(doc),
-            "acceptance diverged on {doc:?}"
-        );
-        assert!(lazy_accepts(doc), "lazy rejected {doc:?}");
+    for doc in GOOD {
+        assert!(parse(doc).is_ok() && lazy_accepts(doc), "{doc:?}");
     }
 }
-
 #[test]
 fn raw_control_characters_in_strings_are_rejected_by_both() {
-    let doc = "{\"a\": \"tab\there\"}"; // a literal tab inside a string
-    assert!(!arena_accepts(doc));
-    assert!(!lazy_accepts(doc));
+    let doc = "{\"a\": \"tab\there\"}";
+    assert!(parse(doc).is_err() && !lazy_accepts(doc));
 }
-
 #[test]
 fn nesting_depth_agrees_at_the_boundary() {
-    let deep = |n: usize| {
-        let mut s = String::new();
-        for _ in 0..n {
-            s.push('[');
-        }
-        for _ in 0..n {
-            s.push(']');
-        }
-        s
-    };
-    // The check runs on openers: 128 levels are accepted, 129 are not.
-    assert_eq!(arena_accepts(&deep(128)), lazy_accepts(&deep(128)));
-    assert!(arena_accepts(&deep(128)));
-    assert_eq!(arena_accepts(&deep(129)), lazy_accepts(&deep(129)));
-    assert!(!arena_accepts(&deep(129)));
+    let deep = |n: usize| "[".repeat(n) + &"]".repeat(n);
+    assert!(parse(&deep(128)).is_ok() && lazy_accepts(&deep(128)));
+    assert!(parse(&deep(129)).is_err() && !lazy_accepts(&deep(129)));
 }
-
 #[test]
 fn the_walk_validates_values_the_consumer_never_reads() {
-    // The garbage sits under "b"; a consumer that only ever asks about
-    // "a" must still see the document rejected, exactly as `parse`
-    // rejects it. Validation runs once, at `root`.
     let doc = "{\"a\": 1, \"b\": 01}";
-    assert!(!arena_accepts(doc));
-    let mut od = Ondemand::new(doc).expect("opens");
-    assert!(od.root().is_err(), "untouched garbage went unvalidated");
+    assert!(parse(doc).is_err() && Ondemand::new(doc).unwrap().root().is_err());
 }
-
-// ---------------------------------------------------------------------
-// Value parity
-// ---------------------------------------------------------------------
-
 #[test]
 fn scalar_values_round_trip_identically() {
-    let docs: &[&str] = &[
-        "null",
-        "true",
-        "false",
-        "0",
-        "-0",
-        "3.5",
-        "1e3",
-        "1E-2",
-        "12345678901234567890",
-        "\"\"",
-        "\"plain\"",
-        "\"with \\\"quotes\\\"\"",
-        "\"escapes \\\" \\\\ \\/ \\b \\f \\n \\r \\t\"",
-        "\"unicode \\u0041\\u00e9\\u20ac\"",
-        "\"emoji \\ud83d\\ude00 surrogate pair\"",
-        "\"héllo wörld\"",
-        "[]",
-        "{}",
-        "[1, [2, [3]]]",
-        "{\"a\": {\"b\": {\"c\": [1, 2, 3]}}}",
+    #[rustfmt::skip]
+    const DOCS: &[&str] = &[
+        "null", "true", "false", "0", "-0", "3.5", "1e3", "1E-2", "12345678901234567890",
+        "\"\"", "\"plain\"", "\"with \\\"quotes\\\"\"", "\"escapes \\\" \\\\ \\/ \\b \\f \\n \\r \\t\"",
+        "\"unicode \\u0041\\u00e9\\u20ac\"", "\"emoji \\ud83d\\ude00 surrogate pair\"",
+        "\"héllo wörld\"", "[]", "{}", "[1, [2, [3]]]", "{\"a\": {\"b\": {\"c\": [1, 2, 3]}}}",
     ];
-    for doc in docs {
-        let arena = parse(doc).expect("arena parses");
-        let want = to_string(arena.root(), &arena);
-        let got = lazy_compact(doc);
-        assert_eq!(got, want, "compact serialisation diverged on {doc:?}");
+    for doc in DOCS {
+        let arena = parse(doc).unwrap();
+        assert_eq!(
+            lazy_compact(doc),
+            to_string(arena.root(), &arena),
+            "{doc:?}"
+        );
     }
 }
-
 #[test]
 fn find_key_returns_the_last_duplicate_like_object_get() {
-    let doc = "{\"k\": {\"v\": 1}, \"x\": 9, \"k\": {\"v\": 2}}";
-    assert_eq!(
-        lazy_find_compact(doc, "k").as_deref(),
-        arena_find_compact(doc, "k").as_deref()
+    let (dup, esc_dup, esc_key) = (
+        "{\"k\": {\"v\": 1}, \"x\": 9, \"k\": {\"v\": 2}}",
+        "{\"a\": 1, \"\\u0061\": 2}",
+        "{\"a\\u0062\": 7}",
     );
-    assert_eq!(lazy_find_compact(doc, "k").as_deref(), Some("{\"v\":2}"));
-
-    // Duplicate keys spelled differently but decoding equal.
-    let doc = "{\"a\": 1, \"\\u0061\": 2}";
-    assert_eq!(
-        lazy_find_compact(doc, "a").as_deref(),
-        arena_find_compact(doc, "a").as_deref()
-    );
-    assert_eq!(lazy_find_compact(doc, "a").as_deref(), Some("2"));
-
-    // An escaped key is looked up by decoded content.
-    let doc = "{\"a\\u0062\": 7}";
-    assert_eq!(lazy_find_compact(doc, "ab").as_deref(), Some("7"));
-    assert_eq!(
-        lazy_find_compact(doc, "ab").as_deref(),
-        arena_find_compact(doc, "ab").as_deref()
-    );
-
-    // Absent keys agree.
-    assert_eq!(lazy_find_compact(doc, "zz"), None);
-    assert_eq!(arena_find_compact(doc, "zz"), None);
-
-    // A lookup on a non-object root is `None`, not an error, on both
-    // sides -- the GLB adapter relies on it for a JSON chunk that
-    // parses as an array or a scalar.
-    assert_eq!(lazy_find_compact("[1, 2]", "a"), None);
-    assert_eq!(arena_find_compact("[1, 2]", "a"), None);
-    assert_eq!(lazy_find_compact("42", "a"), None);
-    assert_eq!(arena_find_compact("42", "a"), None);
+    for (doc, key, want) in [
+        (dup, "k", Some("{\"v\":2}")),
+        (esc_dup, "a", Some("2")),
+        (esc_key, "ab", Some("7")),
+        (esc_key, "zz", None),
+        ("[1, 2]", "a", None),
+        ("42", "a", None),
+    ] {
+        let arena = parse(doc).unwrap();
+        assert_eq!(lazy_find_compact(doc, key).as_deref(), want);
+        assert_eq!(
+            lazy_find_compact(doc, key),
+            arena.root().get(&arena, key).map(|v| to_string(v, &arena))
+        );
+    }
 }
-
 #[test]
 fn lookup_type_mismatches_are_none_not_errors() {
-    let doc = "{\"s\": \"text\", \"n\": 1, \"b\": true, \"o\": {}, \"arr\": []}";
-    // as_str on a non-string: Ok(None), matching Arena's Option.
-    let mut od = Ondemand::new(doc).unwrap();
+    let mut od =
+        Ondemand::new("{\"s\": \"text\", \"n\": 1, \"b\": true, \"o\": {}, \"arr\": []}").unwrap();
     let mut kinds = Vec::new();
     od.root()
         .unwrap()
         .object_entries(|k, v| {
-            let s = v.as_str()?;
-            kinds.push(format!("{}:{}", k, s.is_some()));
+            kinds.push(format!("{}:{}", k, v.as_str()?.is_some()));
             Ok(true)
         })
         .unwrap();
@@ -320,54 +159,48 @@ fn lookup_type_mismatches_are_none_not_errors() {
         kinds,
         ["s:true", "n:false", "b:false", "o:false", "arr:false"]
     );
-
-    // as_u64 on non-numbers and on non-integer numbers is None.
-    let doc = "{\"a\": [1, \"x\", 2.5, true, 3]}";
-    let mut od = Ondemand::new(doc).unwrap();
+    let mut od2 = Ondemand::new("{\"a\": [1, \"x\", 2.5, true, 3]}").unwrap();
     let mut nums = Vec::new();
-    od.root()
+    od2.root()
         .unwrap()
         .find_key("a", |arr| {
-            arr.array_items(|_, item| {
-                nums.push(item.as_u64()?);
+            arr.array_items(|_, it| {
+                nums.push(it.as_u64()?);
                 Ok(true)
             })
         })
         .unwrap();
     assert_eq!(nums, [Some(1), None, None, None, Some(3)]);
 }
-
 #[test]
 fn array_items_agree_with_the_arena() {
     let doc = "{\"shape\": [4096, 1024, 0, 17], \"other\": 1}";
     let arena = parse(doc).unwrap();
-    let want: Vec<Option<u64>> = {
-        let arr = arena
-            .root()
-            .get(&arena, "shape")
-            .unwrap()
-            .as_array(&arena)
-            .unwrap();
-        arr.iter().map(|v| v.as_u64()).collect()
-    };
+    let want: Vec<_> = arena
+        .root()
+        .get(&arena, "shape")
+        .unwrap()
+        .as_array(&arena)
+        .unwrap()
+        .iter()
+        .map(|v| v.as_u64())
+        .collect();
     let mut od = Ondemand::new(doc).unwrap();
     let mut got = Vec::new();
     od.root()
         .unwrap()
         .find_key("shape", |arr| {
-            arr.array_items(|_, item| {
-                got.push(item.as_u64()?);
+            arr.array_items(|_, it| {
+                got.push(it.as_u64()?);
                 Ok(true)
             })
         })
         .unwrap();
     assert_eq!(got, want);
 }
-
 #[test]
 fn raw_returns_the_exact_source_bytes() {
-    let doc = "{ \"a\" :  [1, 2] , \"b\": \"x\" }";
-    let mut od = Ondemand::new(doc).unwrap();
+    let mut od = Ondemand::new("{ \"a\" :  [1, 2] , \"b\": \"x\" }").unwrap();
     let mut raws = Vec::new();
     od.root()
         .unwrap()
@@ -378,68 +211,52 @@ fn raw_returns_the_exact_source_bytes() {
         .unwrap();
     assert_eq!(raws, ["[1, 2]", "\"x\""]);
 }
-
-// ---------------------------------------------------------------------
-// Order parity: the intern-rank quirk, reproduced exactly
-// ---------------------------------------------------------------------
-
 #[test]
 fn key_order_is_intern_rank_not_source_order() {
-    // "x" is interned as a nested key before "a" appears, so the
-    // Arena's BTreeMap emits b, x, a -- not the source order b, a, x.
-    let doc = "{\"b\": {\"x\": 1}, \"a\": 2, \"x\": 3}";
-    assert_eq!(arena_keys_in_order(doc), ["b", "x", "a"]);
-    assert_eq!(lazy_keys_in_arena_order(doc), ["b", "x", "a"]);
-
-    // A value string counts as an occurrence too: "k" is interned as
-    // the value 1's neighbourhood before the root key "j".
-    let doc = "{\"m\": {\"k\": 1}, \"j\": 2, \"k\": 3}";
-    assert_eq!(arena_keys_in_order(doc), ["m", "k", "j"]);
-    assert_eq!(lazy_keys_in_arena_order(doc), ["m", "k", "j"]);
-
-    // The boring case stays boring.
-    let doc = "{\"one\": 1, \"two\": 2, \"three\": 3}";
-    assert_eq!(arena_keys_in_order(doc), ["one", "two", "three"]);
-    assert_eq!(lazy_keys_in_arena_order(doc), ["one", "two", "three"]);
+    for (doc, want) in [
+        ("{\"b\": {\"x\": 1}, \"a\": 2, \"x\": 3}", ["b", "x", "a"]),
+        ("{\"m\": {\"k\": 1}, \"j\": 2, \"k\": 3}", ["m", "k", "j"]),
+        (
+            "{\"one\": 1, \"two\": 2, \"three\": 3}",
+            ["one", "two", "three"],
+        ),
+    ] {
+        assert_eq!(arena_keys_in_order(doc), want);
+        assert_eq!(lazy_keys_in_arena_order(doc), want);
+    }
 }
-
 #[test]
 fn compact_serialisation_reproduces_rank_order_and_dedupe() {
-    let doc = "{\"b\": {\"x\": 1}, \"a\": 2, \"x\": 3}";
-    let arena = parse(doc).unwrap();
-    let want = to_string(arena.root(), &arena);
-    assert_eq!(want, "{\"b\":{\"x\":1},\"x\":3,\"a\":2}");
-    assert_eq!(lazy_compact(doc), want);
-
-    // Duplicate keys collapse to the last value, at the first key's
-    // rank.
-    let doc = "{\"z\": 1, \"a\": 2, \"z\": 3}";
-    let arena = parse(doc).unwrap();
-    let want = to_string(arena.root(), &arena);
-    assert_eq!(lazy_compact(doc), want);
-
-    // Nested objects get the same treatment at every level.
-    let doc = "{\"o\": {\"inner\": 1, \"x\": 2, \"inner\": 3}, \"a\": 0}";
-    let arena = parse(doc).unwrap();
-    let want = to_string(arena.root(), &arena);
-    assert_eq!(lazy_compact(doc), want);
+    for (doc, exact) in [
+        (
+            "{\"b\": {\"x\": 1}, \"a\": 2, \"x\": 3}",
+            Some("{\"b\":{\"x\":1},\"x\":3,\"a\":2}"),
+        ),
+        ("{\"z\": 1, \"a\": 2, \"z\": 3}", None),
+        (
+            "{\"o\": {\"inner\": 1, \"x\": 2, \"inner\": 3}, \"a\": 0}",
+            None,
+        ),
+    ] {
+        let arena = parse(doc).unwrap();
+        let want = to_string(arena.root(), &arena);
+        if let Some(ex) = exact {
+            assert_eq!(want, ex);
+        }
+        assert_eq!(lazy_compact(doc), want);
+    }
 }
-
-// ---------------------------------------------------------------------
-// Never panic on arbitrary bytes
-// ---------------------------------------------------------------------
-
 #[cfg(feature = "std")]
 #[test]
 fn the_lazy_walk_never_panics_on_mutation() {
-    let corpus: Vec<(&str, Vec<u8>)> = vec![
+    let corpus = alloc::vec![
         (
             "valid-object",
-            b"{\"a\": [1, \"two\", {\"b\": null}], \"c\": 3.5}".to_vec(),
+            b"{\"a\": [1, \"two\", {\"b\": null}], \"c\": 3.5}".to_vec()
         ),
         (
             "valid-string",
-            b"\"esc \\u0041 \\ud83d\\ude00 \\\" \\\\\"".to_vec(),
+            b"\"esc \\u0041 \\ud83d\\ude00 \\\" \\\\\"".to_vec()
         ),
         ("valid-num", b"-12.5e+7".to_vec()),
         ("truncated", b"{\"a\": [1, 2".to_vec()),
@@ -456,58 +273,84 @@ fn the_lazy_walk_never_panics_on_mutation() {
         }
     });
 }
-
+fn run_choked_extract(doc: &str) -> (Option<String>, Vec<u64>, Option<String>, Option<String>) {
+    let choker = KeyChoker::new(&["wanted", "asset", "also_wanted!"]);
+    let mut sc = ParserScratch::new();
+    let mut od = LazyOndemand::from_scratch(doc, &mut sc).unwrap();
+    let (mut dtype, mut dims, mut asset, mut also) = (None, Vec::new(), None, None);
+    let sub = KeyChoker::new(&["dtype", "shape"]);
+    od.root()
+        .unwrap()
+        .object_entries_choked(&choker, |slot, _, v| {
+            match slot {
+                0 => v.object_entries_choked(&sub, |ss, _, mut sv| {
+                    if ss == 0 {
+                        dtype = sv.as_str()?.map(|c| c.into_owned());
+                    } else if sv.is_array()? {
+                        sv.array_items(|_, it| {
+                            if let Some(u) = it.as_u64()? {
+                                dims.push(u);
+                            }
+                            Ok(true)
+                        })?;
+                    }
+                    Ok(true)
+                })?,
+                1 => asset = Some(v.to_compact_string()?),
+                2 => also = v.as_str()?.map(|c| c.into_owned()),
+                _ => {}
+            }
+            Ok(true)
+        })
+        .unwrap();
+    od.finish().unwrap();
+    od.into_scratch(&mut sc);
+    (dtype, dims, asset, also)
+}
 #[test]
 fn root_lazy_and_key_choker_skip_unvisited_subtrees() {
-    use super::KeyChoker;
-    use crate::ParserScratch;
-
     let doc = r#"{"ignored":{"a":01,"deep":[1,2,3]},"wanted":{"dtype":"F32","shape":[4,8],"skip":[9,9]},"extra":123,"also_wanted\u0021":"ok"}"#;
     let choker = KeyChoker::new(&["wanted", "also_wanted!"]);
-    let mut scratch = ParserScratch::new();
-    let mut od = Ondemand::from_scratch(doc, &mut scratch).unwrap();
-
-    let mut got_dtype = None;
-    let mut got_also = None;
-    let root = od.root_lazy().unwrap();
-    root.object_entries_choked(&choker, |slot, _k, v| {
-        if slot == 0 {
-            let sub = KeyChoker::new(&["dtype", "shape"]);
-            v.object_entries_choked(&sub, |ss, _sk, sv| {
-                if ss == 0 {
-                    got_dtype = sv.as_str()?.map(|c| c.into_owned());
-                }
-                Ok(true)
-            })?;
-        } else if slot == 1 {
-            got_also = v.as_str()?.map(|c| c.into_owned());
-        }
-        Ok(true)
-    })
-    .unwrap();
+    let mut sc = ParserScratch::new();
+    let mut od = Ondemand::from_scratch(doc, &mut sc).unwrap();
+    let (mut got_dtype, mut got_also, sub) = (None, None, KeyChoker::new(&["dtype", "shape"]));
+    od.root_lazy()
+        .unwrap()
+        .object_entries_choked(&choker, |slot, _, v| {
+            if slot == 0 {
+                v.object_entries_choked(&sub, |ss, _, sv| {
+                    if ss == 0 {
+                        got_dtype = sv.as_str()?.map(|c| c.into_owned());
+                    }
+                    Ok(true)
+                })?;
+            } else if slot == 1 {
+                got_also = v.as_str()?.map(|c| c.into_owned());
+            }
+            Ok(true)
+        })
+        .unwrap();
     od.finish().unwrap();
-    od.into_scratch(&mut scratch);
-
-    assert_eq!(got_dtype.as_deref(), Some("F32"));
-    assert_eq!(got_also.as_deref(), Some("ok"));
+    od.into_scratch(&mut sc);
+    assert_eq!(
+        (got_dtype.as_deref(), got_also.as_deref()),
+        (Some("F32"), Some("ok"))
+    );
 }
-
 #[test]
 fn lazy_find_field_with_and_early_exit_keep_array_cursor_aligned() {
-    use super::LazyOndemand;
-    use crate::ParserScratch;
-
     let doc = r#"{"items":[{"skip":[1,2,{"z":3}],"id":"a","rest":{"deep":9}},{"id":"b","tail":true},{"other":1}]}"#;
-    let mut scratch = ParserScratch::new();
-    let mut od = LazyOndemand::from_scratch(doc, &mut scratch).unwrap();
+    let mut sc = ParserScratch::new();
+    let mut od = LazyOndemand::from_scratch(doc, &mut sc).unwrap();
     let mut ids = Vec::new();
     od.root()
         .unwrap()
         .find_field_with("items", |arr| {
             arr.array_items(|_, item| {
-                let id =
-                    item.find_field_with("id", |v| v.as_str().map(|o| o.map(|c| c.into_owned())))?;
-                ids.push(id.flatten());
+                ids.push(
+                    item.find_field_with("id", |v| v.as_str().map(|o| o.map(|c| c.into_owned())))?
+                        .flatten(),
+                );
                 Ok(true)
             })
         })
@@ -515,127 +358,67 @@ fn lazy_find_field_with_and_early_exit_keep_array_cursor_aligned() {
     od.finish().unwrap();
     assert_eq!(
         ids,
-        alloc::vec![Some(String::from("a")), Some(String::from("b")), None]
+        [Some(String::from("a")), Some(String::from("b")), None]
     );
 }
-
 #[test]
 fn lazy_bitmask_cursor_matches_ondemand_and_skips_subtrees() {
-    use super::{KeyChoker, LazyOndemand};
-    use crate::ParserScratch;
-
     let doc = r#"{"ignored":{"a":01,"deep":[1,2,{"x":9}]},"wanted":{"dtype":"F32","shape":[4,8],"skip":[9,9]},"extra":123,"asset":{"version":"2.0","name":"test"},"also_wanted\u0021":"ok"}"#;
-    let choker = KeyChoker::new(&["wanted", "asset", "also_wanted!"]);
-    let mut scratch = ParserScratch::new();
-    let mut od = LazyOndemand::from_scratch(doc, &mut scratch).unwrap();
-
-    let mut got_dtype = None;
-    let mut got_dims = Vec::new();
-    let mut got_asset = None;
-    let mut got_also = None;
-
-    let root = od.root().unwrap();
-    root.object_entries_choked(&choker, |slot, _k, v| {
-        if slot == 0 {
-            let sub = KeyChoker::new(&["dtype", "shape"]);
-            v.object_entries_choked(&sub, |ss, _sk, mut sv| {
-                if ss == 0 {
-                    got_dtype = sv.as_str()?.map(|c| c.into_owned());
-                } else if sv.is_array()? {
-                    sv.array_items(|_, item| {
-                        if let Some(u) = item.as_u64()? {
-                            got_dims.push(u);
-                        }
-                        Ok(true)
-                    })?;
-                }
-                Ok(true)
-            })?;
-        } else if slot == 1 {
-            got_asset = Some(v.to_compact_string()?);
-        } else if slot == 2 {
-            got_also = v.as_str()?.map(|c| c.into_owned());
-        }
-        Ok(true)
-    })
-    .unwrap();
-    od.finish().unwrap();
-    od.into_scratch(&mut scratch);
-
-    assert_eq!(got_dtype.as_deref(), Some("F32"));
-    assert_eq!(got_dims, alloc::vec![4, 8]);
+    let (dtype, dims, asset, also) = run_choked_extract(doc);
     assert_eq!(
-        got_asset.as_deref(),
-        Some(r#"{"version":"2.0","name":"test"}"#)
+        (
+            dtype.as_deref(),
+            dims.as_slice(),
+            asset.as_deref(),
+            also.as_deref()
+        ),
+        (
+            Some("F32"),
+            &[4, 8][..],
+            Some(r#"{"version":"2.0","name":"test"}"#),
+            Some("ok")
+        ),
     );
-    assert_eq!(got_also.as_deref(), Some("ok"));
 }
-
 #[test]
 fn lazy_key_lookup_handles_escapes_and_literal_backslash_targets() {
-    use super::LazyOndemand;
     let doc = r#"{"a":1,"ab":2,"a\\b":3,"k\"z":4,"esc\nkey":"hit","other":"ignore\\me"}"#;
     let mut od = LazyOndemand::new(doc).unwrap();
-    assert_eq!(
-        od.root()
-            .unwrap()
-            .find_field_with("esc\nkey", |v| v
-                .as_str()
-                .map(|c| c.map(|s| s.into_owned())))
-            .unwrap()
-            .flatten()
-            .as_deref(),
-        Some("hit")
-    );
-
-    // Seeking a target that itself contains a literal backslash (`raw == target` has '\').
-    let mut od2 = LazyOndemand::new(doc).unwrap();
-    assert_eq!(
-        od2.root()
-            .unwrap()
-            .find_field_with("a\\\\b", |v| v.as_i64())
-            .unwrap(),
-        None
-    );
-
-    let mut od3 = LazyOndemand::new(doc).unwrap();
-    assert_eq!(
-        od3.root()
-            .unwrap()
-            .find_field_with("a\\b", |v| v.as_i64())
-            .unwrap(),
-        Some(Some(3))
-    );
+    let got = od
+        .root()
+        .unwrap()
+        .find_field_with("esc\nkey", |v| {
+            v.as_str().map(|c| c.map(|s| s.into_owned()))
+        })
+        .unwrap()
+        .flatten();
+    assert_eq!(got.as_deref(), Some("hit"));
+    for (k, want) in [("a\\\\b", None), ("a\\b", Some(Some(3)))] {
+        let mut lz = LazyOndemand::new(doc).unwrap();
+        assert_eq!(
+            lz.root()
+                .unwrap()
+                .find_field_with(k, |v| v.as_i64())
+                .unwrap(),
+            want
+        );
+    }
 }
-
 #[test]
 fn to_compact_string_rejects_malformed_and_deep_nesting_without_panic() {
-    use super::{LazyOndemand, Ondemand};
-
-    for bad in ["foo", "{\"a\":foo}", "True", "False", "Null"] {
+    let deep = "[".repeat(130) + &"]".repeat(130);
+    for bad in ["foo", "{\"a\":foo}", "True", "False", "Null", deep.as_str()] {
         assert!(
             Ondemand::new(bad)
-                .and_then(|mut od| od.root()?.to_compact_string())
+                .and_then(|mut o| o.root()?.to_compact_string())
                 .is_err(),
-            "od {bad}"
+            "{bad}"
         );
         assert!(
             LazyOndemand::new(bad)
-                .and_then(|mut lazy| lazy.root()?.to_compact_string())
+                .and_then(|mut l| l.root()?.to_compact_string())
                 .is_err(),
-            "lazy {bad}"
+            "{bad}"
         );
     }
-
-    let deep = "[".repeat(130) + &"]".repeat(130);
-    assert!(
-        Ondemand::new(&deep)
-            .and_then(|mut od| od.root()?.to_compact_string())
-            .is_err()
-    );
-    assert!(
-        LazyOndemand::new(&deep)
-            .and_then(|mut lazy| lazy.root()?.to_compact_string())
-            .is_err()
-    );
 }
