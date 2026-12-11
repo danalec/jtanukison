@@ -1,14 +1,14 @@
 [package]
 name = "jtanukison"
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Dan Alec <danalec@gmail.com>"]
 license = "Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/danalec/jtanukison"
-documentation = "https://docs.rs/jtanukison"
-description = "High-performance no_std + alloc SIMD JSON engine: compact tape, arena DOM, on-demand reader, JSON Pointer/JSONPath, serializer, minifier, and Tesla Valve NDJSON/pack layer"
+repository = "https://github.com/danalec/tanukijson"
+documentation = "https://docs.rs/tanukijson"
+description = "DEPRECATED: renamed to tanukijson — please use the tanukijson crate instead."
 keywords = ["json", "simd", "no-std", "parser", "ndjson"]
 categories = ["encoding", "parser-implementations", "no-std"]
 include = [
@@ -18,22 +18,16 @@ include = [
     "/COPYING",
     "/NOTICE",
     "/README.md",
-    "/assets/**",
     "/src/**/*.rs",
-    "/examples/**/*.rs",
 ]
 
 [features]
 default = ["std"]
-std = []
+std = ["tanukijson/std"]
+
+[dependencies]
+tanukijson = { version = "0.2.3", default-features = false }
 
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
-
-[lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(docsrs)'] }
-
-[profile.release]
-lto = "thin"
-codegen-units = 1
