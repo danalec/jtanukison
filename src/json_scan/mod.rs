@@ -952,14 +952,12 @@ impl CompactIndex {
     /// True if any word in `[start, end)` has a bit set in `words`.
     #[inline]
     fn words_any_in_range(words: &[u64], start: usize, end: usize) -> bool {
+        let end = end.min(words.len().saturating_mul(64));
         if start >= end || words.is_empty() {
             return false;
         }
         let first_w = start / 64;
         let last_w = (end - 1) / 64;
-        if last_w >= words.len() {
-            return false;
-        }
         let lo_mask = !0u64 << (start % 64);
         let hi_mask = !0u64 >> (63 - ((end - 1) % 64));
         if first_w == last_w {
@@ -1055,14 +1053,12 @@ fn next_set_in_words(words: &[u64], total_len: usize, pos: usize) -> Option<usiz
 
 #[inline]
 fn first_set_in_range(words: &[u64], start: usize, end: usize) -> Option<usize> {
+    let end = end.min(words.len().saturating_mul(64));
     if start >= end || words.is_empty() {
         return None;
     }
     let first_w = start / 64;
     let last_w = (end - 1) / 64;
-    if last_w >= words.len() {
-        return None;
-    }
     let lo_mask = !0u64 << (start % 64);
     let hi_mask = !0u64 >> (63 - ((end - 1) % 64));
     if first_w == last_w {
@@ -1095,16 +1091,16 @@ fn find_matching_close_byte(
     }
     let mut w_idx = start / 64;
     let mut lo_mask = !0u64 << (start % 64);
-    let mut depth: i32 = 1;
+    let mut depth: usize = 1;
     let n_words = open_braces.len().min(close_braces.len());
 
     while w_idx < n_words {
         let o = open_braces[w_idx] & lo_mask;
         let c = close_braces[w_idx] & lo_mask;
         lo_mask = !0u64;
-        let c_cnt = c.count_ones() as i32;
+        let c_cnt = c.count_ones() as usize;
         if depth > c_cnt {
-            depth += o.count_ones() as i32 - c_cnt;
+            depth = depth + o.count_ones() as usize - c_cnt;
             w_idx += 1;
             continue;
         }
@@ -1410,13 +1406,13 @@ fn matching_close_byte_core(slim: &SlimBitmasks, open_pos: usize) -> Option<usiz
         return Some((w_idx << 6) + c0.trailing_zeros() as usize);
     }
 
-    let mut depth: i32 = 1;
+    let mut depth: usize = 1;
     let mut o = o0;
     let mut c = c0;
     loop {
-        let c_cnt = c.count_ones() as i32;
+        let c_cnt = c.count_ones() as usize;
         if depth > c_cnt {
-            depth += o.count_ones() as i32 - c_cnt;
+            depth = depth + o.count_ones() as usize - c_cnt;
         } else {
             let mut merged = o | c;
             while merged != 0 {
@@ -1458,11 +1454,15 @@ unsafe fn matching_close_byte_bmi(slim: &SlimBitmasks, open_pos: usize) -> Optio
 #[inline(always)]
 #[allow(clippy::absurd_extreme_comparisons, dead_code)]
 const fn len_fits_u32(len: usize) -> bool {
-    len <= u32::MAX as usize
+    len < u32::MAX as usize
 }
 
 /// Scan `bytes` with AVX-512 / AVX2 / SSE4.2 / NEON / WASM `simd128` into [`CompactIndex`].
 pub fn scan_compact_into(bytes: &[u8], out: &mut CompactIndex) {
+    assert!(
+        len_fits_u32(bytes.len()),
+        "input length must be < u32::MAX for u32 token offsets"
+    );
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if len_fits_u32(bytes.len()) && has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
@@ -1506,6 +1506,10 @@ pub fn scan_compact_into(bytes: &[u8], out: &mut CompactIndex) {
 /// and [`Arena`](crate::Arena): omits `open_braces` and `close_braces` masks
 /// that full parsers never read.
 pub fn scan_compact_light_into(bytes: &[u8], out: &mut CompactIndex) {
+    assert!(
+        len_fits_u32(bytes.len()),
+        "input length must be < u32::MAX for u32 token offsets"
+    );
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if len_fits_u32(bytes.len()) && has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
@@ -1589,6 +1593,10 @@ pub fn scan_bitmasks_into(bytes: &[u8], out: &mut CompactBitmasks) {
 /// Populates `out.tokens` (plus a `bytes.len() as u32` sentinel in spare capacity)
 /// along with `has_backslash`, `has_ctrl_error`, `end_in_string`, and `len`.
 pub fn scan_tokens_only_into(bytes: &[u8], out: &mut CompactIndex) {
+    assert!(
+        len_fits_u32(bytes.len()),
+        "input length must be < u32::MAX for u32 token offsets"
+    );
     #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
     if len_fits_u32(bytes.len()) && has_avx512_json() {
         // SAFETY: `has_avx512_json` established AVX512F/BW/VL/VBMI2 + PCLMULQDQ.
@@ -1876,6 +1884,10 @@ pub fn scan_compact_light_scalar_into(bytes: &[u8], out: &mut CompactIndex) {
 }
 
 fn scan_compact_scalar_mode(bytes: &[u8], out: &mut CompactIndex, with_braces: bool) {
+    assert!(
+        len_fits_u32(bytes.len()),
+        "input length must be < u32::MAX for u32 token offsets"
+    );
     if with_braces {
         out.reset_for_len(bytes.len());
     } else {
@@ -1972,6 +1984,10 @@ pub fn scan_bitmasks_scalar_into(bytes: &[u8], out: &mut CompactBitmasks) {
 
 /// Portable scalar reference implementation of [`scan_tokens_only_into`].
 pub fn scan_tokens_only_scalar_into(bytes: &[u8], out: &mut CompactIndex) {
+    assert!(
+        len_fits_u32(bytes.len()),
+        "input length must be < u32::MAX for u32 token offsets"
+    );
     out.reset_tokens_only_for_len(bytes.len());
     if bytes.is_empty() {
         out.finish_bs_sentinel();

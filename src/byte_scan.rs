@@ -14,14 +14,18 @@
 
 /// Skip the value starting at `i` in `bytes` and return the position
 /// just past it. Returns `None` if the value is incomplete.
-pub(super) fn skip_one_value(bytes: &[u8], mut i: usize) -> Option<usize> {
+pub(super) fn skip_one_value(bytes: &[u8], i: usize) -> Option<usize> {
+    skip_one_value_inner(bytes, i, false)
+}
+
+fn skip_one_value_inner(bytes: &[u8], mut i: usize, require_num_delimiter: bool) -> Option<usize> {
     if i >= bytes.len() {
         return None;
     }
     match bytes[i] {
         b'{' | b'[' => {
             i += 1;
-            let mut depth = 1;
+            let mut depth: usize = 1;
             while i < bytes.len() && depth > 0 {
                 let b = bytes[i];
                 if b == b'"' {
@@ -82,6 +86,9 @@ pub(super) fn skip_one_value(bytes: &[u8], mut i: usize) -> Option<usize> {
             {
                 i += 1;
             }
+            if require_num_delimiter && i == bytes.len() {
+                return None;
+            }
             Some(i)
         }
         b't' => {
@@ -111,7 +118,20 @@ pub(super) fn skip_one_value(bytes: &[u8], mut i: usize) -> Option<usize> {
 
 /// Find the end position of the first complete JSON value starting at
 /// the beginning of `bytes`, skipping leading and trailing whitespace.
+///
+/// For streaming buffers (`require_num_delimiter = true`), a bare number that
+/// reaches the end of `bytes` returns `None` so more chunks can be fed.
 pub(super) fn find_document_end(bytes: &[u8]) -> Option<usize> {
+    find_document_end_inner(bytes, true)
+}
+
+/// Variant of [`find_document_end`] used at EOF when no further chunks can
+/// extend a trailing top-level number (called by [`crate::stream::StreamParser::finish`]).
+pub(super) fn find_document_end_finish(bytes: &[u8]) -> Option<usize> {
+    find_document_end_inner(bytes, false)
+}
+
+fn find_document_end_inner(bytes: &[u8], require_num_delimiter: bool) -> Option<usize> {
     let mut i = 0;
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
@@ -119,7 +139,7 @@ pub(super) fn find_document_end(bytes: &[u8]) -> Option<usize> {
     if i >= bytes.len() {
         return None;
     }
-    i = skip_one_value(bytes, i)?;
+    i = skip_one_value_inner(bytes, i, require_num_delimiter)?;
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
         i += 1;
     }

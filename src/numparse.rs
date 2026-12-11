@@ -70,19 +70,32 @@ fn from_u128(mut v: u128) -> Vec<u32> {
     out
 }
 
-/// `a * m`, with `m` a single limb. Returns a fresh vector.
-fn mul_small(a: &[u32], m: u32) -> Vec<u32> {
-    let mut out = Vec::with_capacity(a.len() + 1);
+/// `out = a * m`, reusing `out`'s allocation.
+fn mul_small_into(a: &[u32], m: u32, out: &mut Vec<u32>) {
+    out.clear();
+    out.reserve(a.len() + 1);
     let mut carry: u64 = 0;
-    for limb in a {
-        let p = *limb as u64 * m as u64 + carry;
+    for &limb in a {
+        let p = limb as u64 * m as u64 + carry;
         out.push((p & 0xFFFF_FFFF) as u32);
         carry = p >> 32;
     }
     if carry != 0 {
         out.push(carry as u32);
     }
-    out
+}
+
+/// `a *= m` in place.
+fn mul_small_in_place(a: &mut Vec<u32>, m: u32) {
+    let mut carry: u64 = 0;
+    for limb in a.iter_mut() {
+        let p = *limb as u64 * m as u64 + carry;
+        *limb = (p & 0xFFFF_FFFF) as u32;
+        carry = p >> 32;
+    }
+    if carry != 0 {
+        a.push(carry as u32);
+    }
 }
 
 fn mul(a: &[u32], b: &[u32]) -> Vec<u32> {
@@ -130,11 +143,28 @@ fn shl(a: &[u32], bits: usize) -> Vec<u32> {
     out
 }
 
+const POW10_U32: [u32; 10] = [
+    1,
+    10,
+    100,
+    1_000,
+    10_000,
+    100_000,
+    1_000_000,
+    10_000_000,
+    100_000_000,
+    1_000_000_000,
+];
+
 /// `10^k`, exact, for `k <= MAX_SCALE`.
-fn pow10(k: u32) -> Vec<u32> {
+fn pow10(mut k: u32) -> Vec<u32> {
     let mut v = vec![1u32];
-    for _ in 0..k {
-        v = mul_small(&v, 10);
+    while k >= 9 {
+        mul_small_in_place(&mut v, 1_000_000_000);
+        k -= 9;
+    }
+    if k > 0 {
+        mul_small_in_place(&mut v, POW10_U32[k as usize]);
     }
     v
 }
@@ -201,15 +231,14 @@ fn shl32_add(rem: &mut Vec<u32>, limb: u32) {
 fn divmod(dividend: &[u32], divisor: &[u32]) -> (Vec<u32>, Vec<u32>) {
     let mut quotient = vec![0u32; dividend.len()];
     let mut rem: Vec<u32> = vec![0];
+    let mut trial = Vec::with_capacity(divisor.len() + 1);
     for i in (0..dividend.len()).rev() {
         shl32_add(&mut rem, dividend[i]);
         let (mut lo, mut hi): (u64, u64) = (0, 0xFFFF_FFFF);
         // Invariant: lo*b <= rem < (hi+1)*b. Start hi at the max digit.
-        let mut trial = Vec::with_capacity(divisor.len() + 1);
         while lo < hi {
             let mid = lo + (hi - lo).div_ceil(2);
-            trial.clear();
-            trial.extend_from_slice(&mul_small(divisor, mid as u32));
+            mul_small_into(divisor, mid as u32, &mut trial);
             if cmp(&trial, &rem) != core::cmp::Ordering::Greater {
                 lo = mid;
             } else {
@@ -217,7 +246,8 @@ fn divmod(dividend: &[u32], divisor: &[u32]) -> (Vec<u32>, Vec<u32>) {
             }
         }
         quotient[i] = lo as u32;
-        sub_in_place(&mut rem, &mul_small(divisor, lo as u32));
+        mul_small_into(divisor, lo as u32, &mut trial);
+        sub_in_place(&mut rem, &trial);
     }
     trim(&mut quotient);
     trim(&mut rem);
@@ -935,6 +965,7 @@ fn parse_number_ptr_sink<const BOUNDED: bool, S: NumberSink>(
         let mant_digits = int_digits + frac_digits as usize;
 
         let mut exp_val: i64 = 0;
+        let mut exp_clamped = false;
         if (BOUNDED || p < bytes_end) && (*p == b'e' || *p == b'E') {
             is_float = true;
             p = p.add(1);
@@ -953,6 +984,8 @@ fn parse_number_ptr_sink<const BOUNDED: bool, S: NumberSink>(
                 }
                 if exp_val < 10_000_000 {
                     exp_val = exp_val * 10 + i64::from(d);
+                } else {
+                    exp_clamped = true;
                 }
                 p = p.add(1);
             }
@@ -994,7 +1027,9 @@ fn parse_number_ptr_sink<const BOUNDED: bool, S: NumberSink>(
             return Ok(sink.emit_number(num));
         }
 
-        if mant_digits > 19 && digits_from_first_nonzero(start_digits, mant_end) > 19 {
+        if exp_clamped
+            || (mant_digits > 19 && digits_from_first_nonzero(start_digits, mant_end) > 19)
+        {
             let num_len = p.offset_from(src) as usize;
             let num = parse_number_fallback_slice(&bytes[pos..pos + num_len])?;
             return Ok(sink.emit_number(num));
@@ -1656,5 +1691,12 @@ mod tests {
             pad.extend_from_slice(b"                         ");
             assert!(parse_number_ptr(&pad, 0).is_err(), "accepted '{bad}'");
         }
+
+        // Clamped extreme exponents must go to exact fallback, never lose precision.
+        let z_neg = parse_number_ptr(b"1e-10000000 ", 0).unwrap();
+        assert_eq!(z_neg.as_f64(), 0.0);
+        let z_zero = parse_number_ptr(b"-0e10000000 ", 0).unwrap();
+        assert_eq!(z_zero.as_f64().to_bits(), (-0.0f64).to_bits());
+        assert!(parse_number_ptr(b"1e10000000 ", 0).is_err());
     }
 }

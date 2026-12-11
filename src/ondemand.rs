@@ -297,6 +297,13 @@ impl<'a> Ondemand<'a> {
         scratch: &mut ParserScratch,
     ) -> Result<Self, JsonParseError> {
         let doc = input.as_bytes();
+        if doc.len() >= u32::MAX as usize {
+            return Err(crate::index_parser::error_at_static(
+                &[],
+                0,
+                "Input exceeds maximum supported size (4 GiB - 1)",
+            ));
+        }
         json_scan::scan_compact_into(doc, &mut scratch.index);
         if scratch.index.end_in_string {
             return Err(error_at(doc, 0, "Unterminated string"));
@@ -742,6 +749,7 @@ impl<'c, 'a> Value<'c, 'a> {
         if b != b'{' {
             return Err(self.cur.error_at_pos(pos, "Expected object"));
         }
+        let open_tok = self.cur.tok_idx;
         self.cur.tok_idx += 1;
         if self.cur.tok_idx < self.cur.index.tokens.len()
             && self.cur.doc[self.cur.index.tokens[self.cur.tok_idx] as usize] == b'}'
@@ -786,6 +794,14 @@ impl<'c, 'a> Value<'c, 'a> {
                         cur: &mut *self.cur,
                     },
                 )?;
+                if !live
+                    && let Some((close_pos, next_tok)) =
+                        self.cur.index.skip_container_span(open_tok)
+                    && self.cur.doc[close_pos] == b'}'
+                {
+                    self.cur.tok_idx = next_tok;
+                    return Ok(());
+                }
                 if self.cur.tok_idx == vstart_tok {
                     self.cur.nav_value();
                 }
@@ -825,6 +841,7 @@ impl<'c, 'a> Value<'c, 'a> {
         if b != b'{' {
             return Err(self.cur.error_at_pos(pos, "Expected object"));
         }
+        let open_tok = self.cur.tok_idx;
         self.cur.tok_idx += 1;
         if self.cur.tok_idx < self.cur.index.tokens.len()
             && self.cur.doc[self.cur.index.tokens[self.cur.tok_idx] as usize] == b'}'
@@ -887,6 +904,14 @@ impl<'c, 'a> Value<'c, 'a> {
                             cur: &mut *self.cur,
                         },
                     )?;
+                    if !live
+                        && let Some((close_pos, next_tok)) =
+                            self.cur.index.skip_container_span(open_tok)
+                        && self.cur.doc[close_pos] == b'}'
+                    {
+                        self.cur.tok_idx = next_tok;
+                        return Ok(());
+                    }
                     if self.cur.tok_idx == vstart_tok {
                         self.cur.nav_value();
                     }
@@ -952,6 +977,7 @@ impl<'c, 'a> Value<'c, 'a> {
         if b != b'[' {
             return Err(self.cur.error_at_pos(pos, "Expected array"));
         }
+        let open_tok = self.cur.tok_idx;
         self.cur.tok_idx += 1;
         if self.cur.tok_idx < self.cur.index.tokens.len()
             && self.cur.doc[self.cur.index.tokens[self.cur.tok_idx] as usize] == b']'
@@ -970,6 +996,14 @@ impl<'c, 'a> Value<'c, 'a> {
                         cur: &mut *self.cur,
                     },
                 )?;
+                if !live
+                    && let Some((close_pos, next_tok)) =
+                        self.cur.index.skip_container_span(open_tok)
+                    && self.cur.doc[close_pos] == b']'
+                {
+                    self.cur.tok_idx = next_tok;
+                    return Ok(());
+                }
                 if self.cur.tok_idx == vstart_tok {
                     self.cur.nav_value();
                 }
@@ -998,7 +1032,7 @@ impl<'c, 'a> Value<'c, 'a> {
     /// Serialise the value as compact JSON, byte-identical to `Arena` `to_string`.
     pub fn to_compact_string(self) -> Result<String, JsonParseError> {
         let cur = self.cur;
-        let mini = Mini::parse(cur)?;
+        let mini = Mini::parse(cur, 0)?;
         let mut keys: Vec<&str> = Vec::new();
         mini.collect_keys(&mut keys);
         let ranks = cur.first_string_positions(&keys);
@@ -1144,13 +1178,16 @@ enum Mini<'a> {
 }
 
 impl<'a> Mini<'a> {
-    fn parse(cur: &mut Ondemand<'a>) -> Result<Self, JsonParseError> {
-        let (_, b) = Value { cur: &mut *cur }.at()?;
+    fn parse(cur: &mut Ondemand<'a>, depth: u32) -> Result<Self, JsonParseError> {
+        let (pos, b) = Value { cur: &mut *cur }.at()?;
+        if (b == b'{' || b == b'[') && depth >= MAX_DEPTH {
+            return Err(cur.error_at_pos(pos, "Nesting too deep"));
+        }
         match b {
             b'{' => {
                 let mut entries = Vec::new();
                 Value { cur }.object_entries(|k, child| {
-                    entries.push((k, Mini::parse(child.cur)?));
+                    entries.push((k, Mini::parse(child.cur, depth + 1)?));
                     Ok(true)
                 })?;
                 Ok(Mini::Obj(entries))
@@ -1158,29 +1195,34 @@ impl<'a> Mini<'a> {
             b'[' => {
                 let mut items = Vec::new();
                 Value { cur }.array_items(|_, child| {
-                    items.push(Mini::parse(child.cur)?);
+                    items.push(Mini::parse(child.cur, depth + 1)?);
                     Ok(true)
                 })?;
                 Ok(Mini::Arr(items))
             }
-            b'"' => Ok(Mini::Str(
-                Value { cur }
+            b'"' => {
+                let s = Value { cur }
                     .as_str()?
-                    .expect("string kind checked by at()"),
-            )),
-            b't' | b'T' | b'f' | b'F' => Ok(Mini::Bool(
-                Value { cur }.as_bool()?.expect("bool kind checked by at()"),
-            )),
-            b'n' | b'N' => {
-                let pos = cur.index.tokens[cur.tok_idx] as usize;
+                    .ok_or_else(|| error_at_static(cur.doc, pos, "Expected string"))?;
+                Ok(Mini::Str(s))
+            }
+            b't' | b'f' => {
+                let v = Value { cur }
+                    .as_bool()?
+                    .ok_or_else(|| error_at_static(cur.doc, pos, "Expected boolean"))?;
+                Ok(Mini::Bool(v))
+            }
+            b'n' => {
                 cur.skip_literal(pos, b"null")?;
                 Ok(Mini::Null)
             }
-            _ => Ok(Mini::Num(
-                Value { cur }
+            b'-' | b'0'..=b'9' => {
+                let n = Value { cur }
                     .as_number()?
-                    .expect("number kind checked by at()"),
-            )),
+                    .ok_or_else(|| error_at_static(cur.doc, pos, "Expected number"))?;
+                Ok(Mini::Num(n))
+            }
+            _ => Err(cur.error_at_pos(pos, format!("Unexpected character '{}'", b as char))),
         }
     }
 
@@ -1393,6 +1435,18 @@ impl<'a> LazyOndemand<'a> {
             cur_word_idx,
             cur_word,
         })
+    }
+
+    /// Save current cursor position/word state for deterministic re-walk in queries.
+    #[inline]
+    pub(crate) fn save_cursor(&self) -> (usize, usize, u64) {
+        (self.cur_pos, self.cur_word_idx, self.cur_word)
+    }
+
+    /// Restore cursor position/word state saved by [`Self::save_cursor`].
+    #[inline]
+    pub(crate) fn restore_cursor(&mut self, state: (usize, usize, u64)) {
+        (self.cur_pos, self.cur_word_idx, self.cur_word) = state;
     }
 
     /// Return the internal [`SlimBitmasks`] buffer to `scratch` for reuse.
@@ -2384,7 +2438,7 @@ impl<'c, 'a> LazyValue<'c, 'a> {
     /// Serialise the value as compact JSON, byte-identical to `Arena` `to_string`.
     pub fn to_compact_string(self) -> Result<String, JsonParseError> {
         let cur = self.cur;
-        let mini = Mini::parse_lazy(cur)?;
+        let mini = Mini::parse_lazy(cur, 0)?;
         let mut keys: Vec<&str> = Vec::new();
         mini.collect_keys(&mut keys);
         let ranks = first_string_positions_slim(cur.doc, &cur.bm, &keys);
@@ -2399,13 +2453,16 @@ impl<'c, 'a> LazyValue<'c, 'a> {
 }
 
 impl<'a> Mini<'a> {
-    fn parse_lazy(cur: &mut LazyOndemand<'a>) -> Result<Self, JsonParseError> {
+    fn parse_lazy(cur: &mut LazyOndemand<'a>, depth: u32) -> Result<Self, JsonParseError> {
         let (pos, b) = LazyValue { cur: &mut *cur }.at()?;
+        if (b == b'{' || b == b'[') && depth >= MAX_DEPTH {
+            return Err(error_at_static(cur.doc, pos, "Nesting too deep"));
+        }
         match b {
             b'{' => {
                 let mut entries = Vec::new();
                 LazyValue { cur }.object_entries(|k, child| {
-                    entries.push((k, Mini::parse_lazy(child.cur)?));
+                    entries.push((k, Mini::parse_lazy(child.cur, depth + 1)?));
                     Ok(true)
                 })?;
                 Ok(Mini::Obj(entries))
@@ -2413,29 +2470,37 @@ impl<'a> Mini<'a> {
             b'[' => {
                 let mut items = Vec::new();
                 LazyValue { cur }.array_items(|_, child| {
-                    items.push(Mini::parse_lazy(child.cur)?);
+                    items.push(Mini::parse_lazy(child.cur, depth + 1)?);
                     Ok(true)
                 })?;
                 Ok(Mini::Arr(items))
             }
-            b'"' => Ok(Mini::Str(
-                LazyValue { cur }
+            b'"' => {
+                let s = LazyValue { cur }
                     .as_str()?
-                    .expect("string kind checked by at()"),
-            )),
-            b't' | b'T' | b'f' | b'F' => Ok(Mini::Bool(
-                LazyValue { cur }
+                    .ok_or_else(|| error_at_static(cur.doc, pos, "Expected string"))?;
+                Ok(Mini::Str(s))
+            }
+            b't' | b'f' => {
+                let v = LazyValue { cur }
                     .as_bool()?
-                    .expect("bool kind checked by at()"),
-            )),
-            b'n' | b'N' => {
+                    .ok_or_else(|| error_at_static(cur.doc, pos, "Expected boolean"))?;
+                Ok(Mini::Bool(v))
+            }
+            b'n' => {
                 cur.skip_literal(pos, b"null")?;
                 Ok(Mini::Null)
             }
-            _ => Ok(Mini::Num(
-                LazyValue { cur }
+            b'-' | b'0'..=b'9' => {
+                let n = LazyValue { cur }
                     .as_number()?
-                    .expect("number kind checked by at()"),
+                    .ok_or_else(|| error_at_static(cur.doc, pos, "Expected number"))?;
+                Ok(Mini::Num(n))
+            }
+            _ => Err(error_at(
+                cur.doc,
+                pos,
+                format!("Unexpected character '{}'", b as char),
             )),
         }
     }

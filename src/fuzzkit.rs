@@ -172,36 +172,43 @@ pub fn assert_never_panics_within(
     budget: std::time::Duration,
     f: impl Fn(&[u8]) + Send + Sync + 'static,
 ) {
+    if rounds == 0 || corpus.is_empty() {
+        return;
+    }
     let mut rng = Rng::new(0x9E37_79B9_7F4A_7C15);
     let f = std::sync::Arc::new(f);
+    let (req_tx, req_rx) = std::sync::mpsc::channel::<std::sync::Arc<[u8]>>();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let f_worker = std::sync::Arc::clone(&f);
+    let handle = std::thread::spawn(move || {
+        while let Ok(work) = req_rx.recv() {
+            f_worker(&work);
+            if done_tx.send(()).is_err() {
+                break;
+            }
+        }
+    });
+
     for (seed_name, data) in &corpus {
         for round in 0..rounds {
             let input = mutate(&mut rng, data);
-            let (tx, rx) = std::sync::mpsc::channel();
-            let work = input.clone();
-            let f = std::sync::Arc::clone(&f);
-            let handle = std::thread::spawn(move || {
-                f(&work);
-                let _ = tx.send(());
-            });
-            match rx.recv_timeout(budget) {
-                Ok(()) => {
-                    // propagate a parser panic with the repro input
-                    if handle.join().is_err() {
-                        panic!(
-                            "{name}: panicked on round {round} (seed '{seed_name}')\n\
-                             repro hex: {}\n",
-                            repro_hex(&input)
-                        );
-                    }
-                }
+            let work: std::sync::Arc<[u8]> = std::sync::Arc::from(input);
+            if req_tx.send(std::sync::Arc::clone(&work)).is_err() {
+                let _ = handle.join();
+                panic!(
+                    "{name}: panicked on round {round} (seed '{seed_name}')\n\
+                     repro hex: {}\n",
+                    repro_hex(&work)
+                );
+            }
+            match done_rx.recv_timeout(budget) {
+                Ok(()) => {}
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    // the worker panicked before sending; join to reap it
                     let _ = handle.join();
                     panic!(
                         "{name}: panicked on round {round} (seed '{seed_name}')\n\
                          repro hex: {}\n",
-                        repro_hex(&input)
+                        repro_hex(&work)
                     );
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -213,13 +220,15 @@ pub fn assert_never_panics_within(
                     std::eprintln!(
                         "{name}: hung on round {round} (seed '{seed_name}')\n\
                          repro hex: {}\n",
-                        repro_hex(&input)
+                        repro_hex(&work)
                     );
                     std::process::exit(HANG_EXIT_CODE);
                 }
             }
         }
     }
+    drop(req_tx);
+    let _ = handle.join();
 }
 
 /// `assert_never_panics` is `std`-only because it spawns worker threads

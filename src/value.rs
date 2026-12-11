@@ -594,31 +594,38 @@ impl From<f32> for Value {
 
 impl From<i64> for Value {
     fn from(n: i64) -> Self {
-        Value::num(n as f64)
+        Value::Number(Number::I64(n))
     }
 }
 
 impl From<i32> for Value {
     fn from(n: i32) -> Self {
-        Value::num(n as f64)
+        Value::Number(Number::I64(i64::from(n)))
     }
 }
 
 impl From<u64> for Value {
     fn from(n: u64) -> Self {
-        Value::num(n as f64)
+        match i64::try_from(n) {
+            Ok(i) => Value::Number(Number::I64(i)),
+            Err(_) => Value::Number(Number::U64(n)),
+        }
     }
 }
 
 impl From<u32> for Value {
     fn from(n: u32) -> Self {
-        Value::num(n as f64)
+        Value::Number(Number::I64(i64::from(n)))
     }
 }
 
 impl From<usize> for Value {
     fn from(n: usize) -> Self {
-        Value::num(n as f64)
+        let u = n as u64;
+        match i64::try_from(u) {
+            Ok(i) => Value::Number(Number::I64(i)),
+            Err(_) => Value::Number(Number::U64(u)),
+        }
     }
 }
 
@@ -1017,5 +1024,16 @@ mod tests {
             1
         );
         assert_eq!(arena.strings().len(), 1);
+    }
+
+    #[test]
+    fn from_integer_preserves_exact_64bit_values() {
+        assert_eq!(Value::from(i64::MAX).as_i64(), Some(i64::MAX));
+        assert_eq!(Value::from(i64::MIN).as_i64(), Some(i64::MIN));
+        assert_eq!(Value::from(u64::MAX).as_u64(), Some(u64::MAX));
+        assert_eq!(Value::from(u64::MAX).as_i64(), None);
+        assert_eq!(Value::from(i32::MIN).as_i64(), Some(i64::from(i32::MIN)));
+        assert_eq!(Value::from(u32::MAX).as_u64(), Some(u64::from(u32::MAX)));
+        assert_eq!(Value::from(usize::MAX).as_u64(), Some(usize::MAX as u64));
     }
 }

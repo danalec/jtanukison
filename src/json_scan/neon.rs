@@ -126,19 +126,16 @@ impl TablesNeon {
     }
 }
 
-#[inline]
-fn write_indices_neon_fast(out: &mut alloc::vec::Vec<u32>, idx: u32, mut bits: u64) {
+#[inline(always)]
+unsafe fn write_indices_neon_ptr(tail: &mut *mut u32, idx: u32, mut bits: u64) {
     if bits == 0 {
         return;
     }
     let cnt = bits.count_ones() as usize;
-    out.reserve(64);
-    let mut l = out.len();
-    let final_len = l + cnt;
-    // SAFETY: `out.reserve(64)` guarantees room for up to 64 elements past `l`;
-    // each loop iteration writes 4 elements (max 64 total) and `set_len(final_len)` truncates cleanly.
+    // SAFETY: caller guarantees >= 64 writable `u32` slots starting at `*tail`.
     unsafe {
-        let ptr = out.as_mut_ptr();
+        let mut ptr = *tail;
+        let next_tail = ptr.add(cnt);
         while bits != 0 {
             let v0 = bits.trailing_zeros();
             bits &= bits.wrapping_sub(1);
@@ -149,13 +146,13 @@ fn write_indices_neon_fast(out: &mut alloc::vec::Vec<u32>, idx: u32, mut bits: u
             let v3 = bits.trailing_zeros();
             bits &= bits.wrapping_sub(1);
 
-            ptr.add(l).write(idx + v0);
-            ptr.add(l + 1).write(idx + v1);
-            ptr.add(l + 2).write(idx + v2);
-            ptr.add(l + 3).write(idx + v3);
-            l += 4;
+            ptr.write(idx + v0);
+            ptr.add(1).write(idx + v1);
+            ptr.add(2).write(idx + v2);
+            ptr.add(3).write(idx + v3);
+            ptr = ptr.add(4);
         }
-        out.set_len(final_len);
+        *tail = next_tail;
     }
 }
 
@@ -200,14 +197,22 @@ pub fn scan_compact_light_neon_into(bytes: &[u8], out: &mut CompactIndex) {
 }
 
 fn scan_compact_neon_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &mut CompactIndex) {
+    if bytes.len() < 64 {
+        if WITH_BRACES {
+            super::scan_compact_scalar_into(bytes, out);
+        } else {
+            super::scan_compact_light_scalar_into(bytes, out);
+        }
+        return;
+    }
     if WITH_BRACES {
         out.reset_for_len(bytes.len());
     } else {
         out.reset_light_for_len(bytes.len());
     }
-    if bytes.is_empty() {
-        return;
-    }
+    out.tokens.reserve(bytes.len() + 64);
+    let tok_base = out.tokens.as_mut_ptr();
+    let mut tok_tail = tok_base;
 
     // SAFETY: ARM64 `neon` feature is active.
     let tables = unsafe { TablesNeon::new() };
@@ -299,10 +304,14 @@ fn scan_compact_neon_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &mut Compa
             } else {
                 out.push_light_word_masks(toggle, str_bs, ctrl);
             }
-            write_indices_neon_fast(&mut out.tokens, at as u32, tokens_mask);
+            // SAFETY: `tokens` pre-reserved `bytes.len() + 64` and inside `unsafe`.
+            write_indices_neon_ptr(&mut tok_tail, at as u32, tokens_mask);
         }
         at += BLOCK;
     }
+
+    // SAFETY: `tok_tail` wrote within pre-reserved capacity.
+    unsafe { out.tokens.set_len(tok_tail.offset_from(tok_base) as usize) };
 
     // SAFETY: NEON `vmaxvq_u8` is safe.
     if unsafe { vmaxvq_u8(non_ascii_v) } >= 0x80 {
@@ -318,10 +327,11 @@ fn scan_compact_neon_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &mut Compa
 
 /// Bitmask-only ARM64 NEON Stage-1 scan into [`super::CompactBitmasks`].
 pub fn scan_bitmasks_neon_into(bytes: &[u8], out: &mut super::CompactBitmasks) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if bytes.len() < 64 {
+        super::scan_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
 
     // SAFETY: ARM64 `neon` feature is active.
     let tables = unsafe { TablesNeon::new() };
@@ -426,12 +436,13 @@ pub fn scan_bitmasks_neon_into(bytes: &[u8], out: &mut super::CompactBitmasks) {
 
 /// Token-only ARM64 NEON Stage-1 scan into `out.tokens` without bitmask stores.
 pub fn scan_tokens_only_neon_into(bytes: &[u8], out: &mut CompactIndex) {
-    out.reset_tokens_only_for_len(bytes.len());
-    if bytes.is_empty() {
-        out.finish_bs_sentinel();
-        out.write_token_sentinel(0);
+    if bytes.len() < 64 {
+        super::scan_tokens_only_scalar_into(bytes, out);
         return;
     }
+    out.reset_tokens_only_for_len(bytes.len());
+    let tok_base = out.tokens.as_mut_ptr();
+    let mut tok_tail = tok_base;
 
     // SAFETY: ARM64 `neon` feature is active.
     let tables = unsafe { TablesNeon::new() };
@@ -504,10 +515,14 @@ pub fn scan_tokens_only_neon_into(bytes: &[u8], out: &mut CompactIndex) {
                 bs_acc |= str_bs;
                 out.push_bs_positions(at as u32, str_bs);
             }
-            write_indices_neon_fast(&mut out.tokens, at as u32, tokens_mask);
+            // SAFETY: `tokens` pre-reserved `bytes.len() + 66` and inside `unsafe`.
+            write_indices_neon_ptr(&mut tok_tail, at as u32, tokens_mask);
         }
         at += BLOCK;
     }
+
+    // SAFETY: `tok_tail` wrote within pre-reserved capacity.
+    unsafe { out.tokens.set_len(tok_tail.offset_from(tok_base) as usize) };
 
     out.has_backslash = bs_acc != 0;
     out.has_ctrl_error = ctrl_acc != 0;
@@ -523,10 +538,11 @@ pub fn scan_tokens_only_neon_into(bytes: &[u8], out: &mut CompactIndex) {
 
 /// Slim interleaved bitmask ARM64 NEON Stage-1 scan into [`super::SlimBitmasks`].
 pub fn scan_slim_bitmasks_neon_into(bytes: &[u8], out: &mut super::SlimBitmasks) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if bytes.len() < 64 {
+        super::scan_slim_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
 
     // SAFETY: ARM64 `neon` feature is active.
     let tables = unsafe { TablesNeon::new() };

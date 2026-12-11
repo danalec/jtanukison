@@ -101,20 +101,17 @@ fn fold4(w0: u16, w1: u16, w2: u16, w3: u16) -> u64 {
     u64::from(w0) | (u64::from(w1) << 16) | (u64::from(w2) << 32) | (u64::from(w3) << 48)
 }
 
-#[target_feature(enable = "ssse3,sse4.1,sse4.2")]
-#[inline]
-unsafe fn write_indices_sse42(out: &mut alloc::vec::Vec<u32>, idx: u32, mut bits: u64) {
+#[inline(always)]
+unsafe fn write_indices_sse42_ptr(tail: &mut *mut u32, idx: u32, mut bits: u64) {
     if bits == 0 {
         return;
     }
     let cnt = bits.count_ones() as usize;
-    out.reserve(64);
-    let mut l = out.len();
-    let final_len = l + cnt;
-    // SAFETY: `out.reserve(64)` guarantees room for at least 64 `u32` slots past `l`.
+    // SAFETY: caller guarantees >= 64 writable `u32` slots starting at `*tail`.
     unsafe {
         let base_v = _mm_set1_epi32(idx as i32);
-        let ptr = out.as_mut_ptr();
+        let mut ptr = *tail;
+        let next_tail = ptr.add(cnt);
         while bits != 0 {
             let v0 = bits.trailing_zeros() as i32;
             bits &= bits.wrapping_sub(1);
@@ -126,10 +123,10 @@ unsafe fn write_indices_sse42(out: &mut alloc::vec::Vec<u32>, idx: u32, mut bits
             bits &= bits.wrapping_sub(1);
 
             let v = _mm_add_epi32(base_v, _mm_set_epi32(v3, v2, v1, v0));
-            _mm_storeu_si128(ptr.add(l) as *mut __m128i, v);
-            l += 4;
+            _mm_storeu_si128(ptr as *mut __m128i, v);
+            ptr = ptr.add(4);
         }
-        out.set_len(final_len);
+        *tail = next_tail;
     }
 }
 
@@ -142,17 +139,32 @@ unsafe fn write_indices_sse42(out: &mut alloc::vec::Vec<u32>, idx: u32, mut bits
 pub unsafe fn scan_sse42(bytes: &[u8]) -> super::StructuralIndex {
     if crate::detect::pclmulqdq() {
         // SAFETY: `pclmulqdq` verified by runtime probe.
-        unsafe { scan_sse42_inner::<true>(bytes) }
+        unsafe { scan_sse42_clmul(bytes) }
     } else {
         // SAFETY: SSE4.2 established by caller.
         unsafe { scan_sse42_inner::<false>(bytes) }
     }
 }
 
+#[target_feature(enable = "ssse3,sse4.1,sse4.2,pclmulqdq")]
+unsafe fn scan_sse42_clmul(bytes: &[u8]) -> super::StructuralIndex {
+    // SAFETY: `pclmulqdq` + SSE4.2 enabled by wrapper contract.
+    unsafe { scan_sse42_impl::<true>(bytes) }
+}
+
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
 pub(crate) unsafe fn scan_sse42_inner<const USE_CLMUL: bool>(
     bytes: &[u8],
 ) -> super::StructuralIndex {
+    if USE_CLMUL && crate::detect::pclmulqdq() {
+        unsafe { scan_sse42_clmul(bytes) }
+    } else {
+        unsafe { scan_sse42_impl::<false>(bytes) }
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_sse42_impl<const USE_CLMUL: bool>(bytes: &[u8]) -> super::StructuralIndex {
     // SAFETY: SSE4.2 established by caller.
     let tables = unsafe { Tables128::new() };
     let mut builder = Builder::new(bytes.len());
@@ -196,9 +208,13 @@ pub(crate) unsafe fn scan_sse42_inner<const USE_CLMUL: bool>(
 /// Caller must ensure `crate::detect::sse42_json()` is true and `bytes.len() <= u32::MAX as usize`.
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
 pub unsafe fn scan_compact_sse42_into(bytes: &[u8], out: &mut CompactIndex) {
+    if bytes.len() < 64 {
+        super::scan_compact_scalar_into(bytes, out);
+        return;
+    }
     if crate::detect::pclmulqdq() {
         // SAFETY: features verified by caller + probe.
-        unsafe { scan_compact_sse42_mode::<true, true>(bytes, out) };
+        unsafe { scan_compact_sse42_clmul::<true>(bytes, out) };
     } else {
         // SAFETY: features verified by caller.
         unsafe { scan_compact_sse42_mode::<true, false>(bytes, out) };
@@ -212,13 +228,23 @@ pub unsafe fn scan_compact_sse42_into(bytes: &[u8], out: &mut CompactIndex) {
 /// Caller must ensure `crate::detect::sse42_json()` is true and `bytes.len() <= u32::MAX as usize`.
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
 pub unsafe fn scan_compact_light_sse42_into(bytes: &[u8], out: &mut CompactIndex) {
+    if bytes.len() < 64 {
+        super::scan_compact_light_scalar_into(bytes, out);
+        return;
+    }
     if crate::detect::pclmulqdq() {
         // SAFETY: features verified by caller + probe.
-        unsafe { scan_compact_sse42_mode::<false, true>(bytes, out) };
+        unsafe { scan_compact_sse42_clmul::<false>(bytes, out) };
     } else {
         // SAFETY: features verified by caller.
         unsafe { scan_compact_sse42_mode::<false, false>(bytes, out) };
     }
+}
+
+#[target_feature(enable = "ssse3,sse4.1,sse4.2,pclmulqdq")]
+unsafe fn scan_compact_sse42_clmul<const WITH_BRACES: bool>(bytes: &[u8], out: &mut CompactIndex) {
+    // SAFETY: `pclmulqdq` + SSE4.2 enabled by wrapper contract.
+    unsafe { scan_compact_sse42_impl::<WITH_BRACES, true>(bytes, out) };
 }
 
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
@@ -226,14 +252,34 @@ pub(crate) unsafe fn scan_compact_sse42_mode<const WITH_BRACES: bool, const USE_
     bytes: &[u8],
     out: &mut CompactIndex,
 ) {
+    if USE_CLMUL && crate::detect::pclmulqdq() {
+        unsafe { scan_compact_sse42_clmul::<WITH_BRACES>(bytes, out) };
+    } else {
+        unsafe { scan_compact_sse42_impl::<WITH_BRACES, false>(bytes, out) };
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_compact_sse42_impl<const WITH_BRACES: bool, const USE_CLMUL: bool>(
+    bytes: &[u8],
+    out: &mut CompactIndex,
+) {
+    if bytes.len() < 64 {
+        if WITH_BRACES {
+            super::scan_compact_scalar_into(bytes, out);
+        } else {
+            super::scan_compact_light_scalar_into(bytes, out);
+        }
+        return;
+    }
     if WITH_BRACES {
         out.reset_for_len(bytes.len());
     } else {
         out.reset_light_for_len(bytes.len());
     }
-    if bytes.is_empty() {
-        return;
-    }
+    out.tokens.reserve(bytes.len() + 64);
+    let tok_base = out.tokens.as_mut_ptr();
+    let mut tok_tail = tok_base;
 
     // SAFETY: SSE4.2 established by caller.
     let tables = unsafe { Tables128::new() };
@@ -295,10 +341,13 @@ pub(crate) unsafe fn scan_compact_sse42_mode<const WITH_BRACES: bool, const USE_
             out.push_light_word_masks(toggle, str_bs, ctrl);
         }
 
-        // SAFETY: SSE4.2 established by caller.
-        unsafe { write_indices_sse42(&mut out.tokens, at as u32, tokens_mask) };
+        // SAFETY: SSE4.2 established by caller and `tokens` pre-reserved `bytes.len() + 64`.
+        unsafe { write_indices_sse42_ptr(&mut tok_tail, at as u32, tokens_mask) };
         at += BLOCK;
     }
+
+    // SAFETY: `tok_tail` wrote within pre-reserved capacity.
+    unsafe { out.tokens.set_len(tok_tail.offset_from(tok_base) as usize) };
 
     #[allow(unused_unsafe)]
     if unsafe { _mm_movemask_epi8(non_ascii_acc) } != 0 {
@@ -320,13 +369,22 @@ pub(crate) unsafe fn scan_compact_sse42_mode<const WITH_BRACES: bool, const USE_
 /// Caller must ensure `crate::detect::sse42_json()` is true.
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
 pub unsafe fn scan_bitmasks_sse42_into(bytes: &[u8], out: &mut super::CompactBitmasks) {
+    if bytes.len() < 64 {
+        super::scan_bitmasks_scalar_into(bytes, out);
+        return;
+    }
     if crate::detect::pclmulqdq() {
         // SAFETY: features verified by caller + probe.
-        unsafe { scan_bitmasks_sse42_mode::<true>(bytes, out) };
+        unsafe { scan_bitmasks_sse42_clmul(bytes, out) };
     } else {
         // SAFETY: features verified by caller.
         unsafe { scan_bitmasks_sse42_mode::<false>(bytes, out) };
     }
+}
+
+#[target_feature(enable = "ssse3,sse4.1,sse4.2,pclmulqdq")]
+unsafe fn scan_bitmasks_sse42_clmul(bytes: &[u8], out: &mut super::CompactBitmasks) {
+    unsafe { scan_bitmasks_sse42_impl::<true>(bytes, out) };
 }
 
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
@@ -334,10 +392,23 @@ pub(crate) unsafe fn scan_bitmasks_sse42_mode<const USE_CLMUL: bool>(
     bytes: &[u8],
     out: &mut super::CompactBitmasks,
 ) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if USE_CLMUL && crate::detect::pclmulqdq() {
+        unsafe { scan_bitmasks_sse42_clmul(bytes, out) };
+    } else {
+        unsafe { scan_bitmasks_sse42_impl::<false>(bytes, out) };
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_bitmasks_sse42_impl<const USE_CLMUL: bool>(
+    bytes: &[u8],
+    out: &mut super::CompactBitmasks,
+) {
+    if bytes.len() < 64 {
+        super::scan_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
 
     // SAFETY: SSE4.2 established by caller.
     let tables = unsafe { Tables128::new() };
@@ -417,13 +488,22 @@ pub(crate) unsafe fn scan_bitmasks_sse42_mode<const USE_CLMUL: bool>(
 /// Caller must ensure `crate::detect::sse42_json()` is true and `bytes.len() <= u32::MAX as usize`.
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
 pub unsafe fn scan_tokens_only_sse42_into(bytes: &[u8], out: &mut CompactIndex) {
+    if bytes.len() < 64 {
+        super::scan_tokens_only_scalar_into(bytes, out);
+        return;
+    }
     if crate::detect::pclmulqdq() {
         // SAFETY: features verified by caller + probe.
-        unsafe { scan_tokens_only_sse42_mode::<true>(bytes, out) };
+        unsafe { scan_tokens_only_sse42_clmul(bytes, out) };
     } else {
         // SAFETY: features verified by caller.
         unsafe { scan_tokens_only_sse42_mode::<false>(bytes, out) };
     }
+}
+
+#[target_feature(enable = "ssse3,sse4.1,sse4.2,pclmulqdq")]
+unsafe fn scan_tokens_only_sse42_clmul(bytes: &[u8], out: &mut CompactIndex) {
+    unsafe { scan_tokens_only_sse42_impl::<true>(bytes, out) };
 }
 
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
@@ -431,12 +511,22 @@ pub(crate) unsafe fn scan_tokens_only_sse42_mode<const USE_CLMUL: bool>(
     bytes: &[u8],
     out: &mut CompactIndex,
 ) {
-    out.reset_tokens_only_for_len(bytes.len());
-    if bytes.is_empty() {
-        out.finish_bs_sentinel();
-        out.write_token_sentinel(0);
+    if USE_CLMUL && crate::detect::pclmulqdq() {
+        unsafe { scan_tokens_only_sse42_clmul(bytes, out) };
+    } else {
+        unsafe { scan_tokens_only_sse42_impl::<false>(bytes, out) };
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_tokens_only_sse42_impl<const USE_CLMUL: bool>(bytes: &[u8], out: &mut CompactIndex) {
+    if bytes.len() < 64 {
+        super::scan_tokens_only_scalar_into(bytes, out);
         return;
     }
+    out.reset_tokens_only_for_len(bytes.len());
+    let tok_base = out.tokens.as_mut_ptr();
+    let mut tok_tail = tok_base;
 
     // SAFETY: SSE4.2 established by caller.
     let tables = unsafe { Tables128::new() };
@@ -483,10 +573,13 @@ pub(crate) unsafe fn scan_tokens_only_sse42_mode<const USE_CLMUL: bool>(
             bs_acc |= str_bs;
             out.push_bs_positions(at as u32, str_bs);
         }
-        // SAFETY: SSE4.2 established by caller.
-        unsafe { write_indices_sse42(&mut out.tokens, at as u32, tokens_mask) };
+        // SAFETY: SSE4.2 established by caller and `tokens` pre-reserved `bytes.len() + 66`.
+        unsafe { write_indices_sse42_ptr(&mut tok_tail, at as u32, tokens_mask) };
         at += BLOCK;
     }
+
+    // SAFETY: `tok_tail` wrote within pre-reserved capacity.
+    unsafe { out.tokens.set_len(tok_tail.offset_from(tok_base) as usize) };
 
     out.has_backslash = bs_acc != 0;
     out.has_ctrl_error = ctrl_acc != 0;
@@ -507,13 +600,22 @@ pub(crate) unsafe fn scan_tokens_only_sse42_mode<const USE_CLMUL: bool>(
 /// Caller must ensure `crate::detect::sse42_json()` is true.
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
 pub unsafe fn scan_slim_bitmasks_sse42_into(bytes: &[u8], out: &mut SlimBitmasks) {
+    if bytes.len() < 64 {
+        super::scan_slim_bitmasks_scalar_into(bytes, out);
+        return;
+    }
     if crate::detect::pclmulqdq() {
         // SAFETY: features verified by caller + probe.
-        unsafe { scan_slim_bitmasks_sse42_mode::<true>(bytes, out) };
+        unsafe { scan_slim_bitmasks_sse42_clmul(bytes, out) };
     } else {
         // SAFETY: features verified by caller.
         unsafe { scan_slim_bitmasks_sse42_mode::<false>(bytes, out) };
     }
+}
+
+#[target_feature(enable = "ssse3,sse4.1,sse4.2,pclmulqdq")]
+unsafe fn scan_slim_bitmasks_sse42_clmul(bytes: &[u8], out: &mut SlimBitmasks) {
+    unsafe { scan_slim_bitmasks_sse42_impl::<true>(bytes, out) };
 }
 
 #[target_feature(enable = "ssse3,sse4.1,sse4.2")]
@@ -521,10 +623,23 @@ pub(crate) unsafe fn scan_slim_bitmasks_sse42_mode<const USE_CLMUL: bool>(
     bytes: &[u8],
     out: &mut SlimBitmasks,
 ) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if USE_CLMUL && crate::detect::pclmulqdq() {
+        unsafe { scan_slim_bitmasks_sse42_clmul(bytes, out) };
+    } else {
+        unsafe { scan_slim_bitmasks_sse42_impl::<false>(bytes, out) };
+    }
+}
+
+#[inline(always)]
+unsafe fn scan_slim_bitmasks_sse42_impl<const USE_CLMUL: bool>(
+    bytes: &[u8],
+    out: &mut SlimBitmasks,
+) {
+    if bytes.len() < 64 {
+        super::scan_slim_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
 
     // SAFETY: SSE4.2 established by caller.
     let tables = unsafe { Tables128::new() };

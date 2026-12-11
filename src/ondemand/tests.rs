@@ -607,3 +607,35 @@ fn lazy_key_lookup_handles_escapes_and_literal_backslash_targets() {
         Some(Some(3))
     );
 }
+
+#[test]
+fn to_compact_string_rejects_malformed_and_deep_nesting_without_panic() {
+    use super::{LazyOndemand, Ondemand};
+
+    for bad in ["foo", "{\"a\":foo}", "True", "False", "Null"] {
+        assert!(
+            Ondemand::new(bad)
+                .and_then(|mut od| od.root()?.to_compact_string())
+                .is_err(),
+            "od {bad}"
+        );
+        assert!(
+            LazyOndemand::new(bad)
+                .and_then(|mut lazy| lazy.root()?.to_compact_string())
+                .is_err(),
+            "lazy {bad}"
+        );
+    }
+
+    let deep = "[".repeat(130) + &"]".repeat(130);
+    assert!(
+        Ondemand::new(&deep)
+            .and_then(|mut od| od.root()?.to_compact_string())
+            .is_err()
+    );
+    assert!(
+        LazyOndemand::new(&deep)
+            .and_then(|mut lazy| lazy.root()?.to_compact_string())
+            .is_err()
+    );
+}

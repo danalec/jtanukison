@@ -230,8 +230,9 @@ unsafe fn write_indices_avx512_ptr(
 ///
 /// Caller must ensure `out.capacity() - out.len() >= 64`.
 /// Avoids `_mm512_mask_compressstoreu_epi8`, which is slow on AMD Zen 4.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,popcnt,bmi1,bmi2,lzcnt")]
 #[inline]
+#[allow(dead_code)]
 pub(crate) unsafe fn write_indices_avx512(out: &mut alloc::vec::Vec<u32>, idx: u32, bits: u64) {
     if bits == 0 {
         return;
@@ -293,7 +294,7 @@ pub unsafe fn scan_avx512(bytes: &[u8]) -> StructuralIndex {
 /// # Safety
 ///
 /// Caller must ensure `super::has_avx512_json()` is true and `bytes.len() <= u32::MAX as usize`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq,popcnt,bmi1,bmi2,lzcnt")]
 pub unsafe fn scan_compact_avx512_into(bytes: &[u8], out: &mut CompactIndex) {
     // SAFETY: target features and bounds established by caller.
     unsafe { scan_compact_avx512_mode::<true>(bytes, out) };
@@ -305,26 +306,32 @@ pub unsafe fn scan_compact_avx512_into(bytes: &[u8], out: &mut CompactIndex) {
 /// # Safety
 ///
 /// Caller must ensure `super::has_avx512_json()` is true and `bytes.len() <= u32::MAX as usize`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq,popcnt,bmi1,bmi2,lzcnt")]
 pub unsafe fn scan_compact_light_avx512_into(bytes: &[u8], out: &mut CompactIndex) {
     // SAFETY: target features and bounds established by caller.
     unsafe { scan_compact_avx512_mode::<false>(bytes, out) };
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq,popcnt,bmi1,bmi2,lzcnt")]
 unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &mut CompactIndex) {
+    if bytes.len() < 64 {
+        if WITH_BRACES {
+            super::scan_compact_scalar_into(bytes, out);
+        } else {
+            super::scan_compact_light_scalar_into(bytes, out);
+        }
+        return;
+    }
     if WITH_BRACES {
         out.reset_for_len(bytes.len());
     } else {
         out.reset_light_for_len(bytes.len());
     }
-    if bytes.is_empty() {
-        return;
-    }
     out.tokens.reserve(bytes.len() + 64);
 
     // SAFETY: target features established by caller.
     let tables = unsafe { Tables512::new() };
+    let lane_offsets = unsafe { lane_offsets_512() };
     let mut carry = super::Carry::default();
     let mut prev_scalar: u64 = 0;
     let mut non_ascii_acc: u64 = 0;
@@ -346,6 +353,9 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
         ctrl: *mut u64,
         open: *mut u64,
         close: *mut u64,
+        tok_base: *mut u32,
+        tok_tail: *mut u32,
+        lane_offsets: __m512i,
         word_idx: usize,
         bs_acc: u64,
         ctrl_acc: u64,
@@ -353,7 +363,6 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
 
     #[inline(always)]
     unsafe fn emit_block<const BRACES: bool>(
-        tokens: &mut alloc::vec::Vec<u32>,
         writers: &mut WordWriters,
         at: usize,
         m: RawMasks,
@@ -376,7 +385,8 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
         let str_bs = m.backslash & str_body;
 
         let wi = writers.word_idx;
-        // SAFETY: `reset_for_len` / `reset_light_for_len` reserved `bytes.len().div_ceil(64) > wi`.
+        // SAFETY: `reset_for_len` / `reset_light_for_len` reserved `bytes.len().div_ceil(64) > wi`,
+        // and `tokens.reserve(bytes.len() + 64)` guarantees room for all token indices.
         unsafe {
             writers.q.add(wi).write(toggle);
             writers.bs.add(wi).write(str_bs);
@@ -387,7 +397,12 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
                 writers.open.add(wi).write(open_b);
                 writers.close.add(wi).write(close_b);
             }
-            write_indices_avx512(tokens, at as u32, tokens_mask);
+            write_indices_avx512_ptr(
+                &mut writers.tok_tail,
+                at as u32,
+                tokens_mask,
+                writers.lane_offsets,
+            );
         }
         writers.bs_acc |= str_bs;
         writers.ctrl_acc |= ctrl;
@@ -399,6 +414,7 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
         (nonquote_scalar << 1) | prev
     }
 
+    let tok_base = out.tokens.as_mut_ptr();
     let mut writers = WordWriters {
         q: out.quote_words.as_mut_ptr(),
         bs: out.string_backslashes.as_mut_ptr(),
@@ -413,6 +429,9 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
         } else {
             core::ptr::null_mut()
         },
+        tok_base,
+        tok_tail: tok_base,
+        lane_offsets,
         word_idx: 0,
         bs_acc: 0,
         ctrl_acc: 0,
@@ -457,22 +476,8 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
             let (m0, na0) = load_raw::<WITH_BRACES>(&tables, bytes.as_ptr().add(at));
             let (m1, na1) = load_raw::<WITH_BRACES>(&tables, bytes.as_ptr().add(at + 64));
             non_ascii_acc |= na0 | na1;
-            emit_block::<WITH_BRACES>(
-                &mut out.tokens,
-                &mut writers,
-                at,
-                m0,
-                &mut carry,
-                &mut prev_scalar,
-            );
-            emit_block::<WITH_BRACES>(
-                &mut out.tokens,
-                &mut writers,
-                at + 64,
-                m1,
-                &mut carry,
-                &mut prev_scalar,
-            );
+            emit_block::<WITH_BRACES>(&mut writers, at, m0, &mut carry, &mut prev_scalar);
+            emit_block::<WITH_BRACES>(&mut writers, at + 64, m1, &mut carry, &mut prev_scalar);
         }
         at += STEP;
     }
@@ -482,21 +487,16 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
         unsafe {
             let (m0, na0) = load_raw::<WITH_BRACES>(&tables, bytes.as_ptr().add(at));
             non_ascii_acc |= na0;
-            emit_block::<WITH_BRACES>(
-                &mut out.tokens,
-                &mut writers,
-                at,
-                m0,
-                &mut carry,
-                &mut prev_scalar,
-            );
+            emit_block::<WITH_BRACES>(&mut writers, at, m0, &mut carry, &mut prev_scalar);
         }
         at += 64;
     }
 
     let word_idx = writers.word_idx;
-    // SAFETY: `word_idx <= bytes.len() / 64 <= reserved capacity`.
+    // SAFETY: `word_idx <= bytes.len() / 64 <= reserved capacity`; `tok_tail` is within `out.tokens` capacity.
     unsafe {
+        out.tokens
+            .set_len(writers.tok_tail.offset_from(writers.tok_base) as usize);
         out.quote_words.set_len(word_idx);
         out.string_backslashes.set_len(word_idx);
         out.ctrl_words.set_len(word_idx);
@@ -527,10 +527,11 @@ unsafe fn scan_compact_avx512_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &
 /// Caller must ensure `super::has_avx512_json()` is true.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq")]
 pub unsafe fn scan_bitmasks_avx512_into(bytes: &[u8], out: &mut CompactBitmasks) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if bytes.len() < 64 {
+        super::scan_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
     // SAFETY: target features established by caller.
     let tables = unsafe { Tables512::new() };
     let mut carry = super::Carry::default();
@@ -708,12 +709,11 @@ unsafe fn clmul_ones_512(x: u64, ones: __m128i) -> u64 {
 /// Caller must ensure `super::has_avx512_json()` is true and `bytes.len() <= u32::MAX as usize`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq,popcnt,bmi1,bmi2,lzcnt")]
 pub unsafe fn scan_tokens_only_avx512_into(bytes: &[u8], out: &mut CompactIndex) {
-    out.reset_tokens_only_for_len(bytes.len());
-    if bytes.is_empty() {
-        out.finish_bs_sentinel();
-        out.write_token_sentinel(0);
+    if bytes.len() < 64 {
+        super::scan_tokens_only_scalar_into(bytes, out);
         return;
     }
+    out.reset_tokens_only_for_len(bytes.len());
     let len = bytes.len();
     let base_ptr = out.tokens.as_mut_ptr();
     let mut tok_tail = base_ptr;
@@ -914,10 +914,11 @@ pub unsafe fn scan_tokens_only_avx512_into(bytes: &[u8], out: &mut CompactIndex)
 /// Caller must ensure `super::has_avx512_json()` is true.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,pclmulqdq,popcnt,bmi1,bmi2,lzcnt")]
 pub unsafe fn scan_slim_bitmasks_avx512_into(bytes: &[u8], out: &mut SlimBitmasks) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if bytes.len() < 64 {
+        super::scan_slim_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
     let len = bytes.len();
     let mut prev_in_string: u64 = 0;
     let mut prev_escaped: u64 = 0;

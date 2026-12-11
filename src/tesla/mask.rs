@@ -32,6 +32,10 @@ use super::prefilter::memchr_newline;
     target_feature = "sse2"
 ))]
 use crate::detect;
+#[cfg(all(target_arch = "x86", target_feature = "sse2"))]
+use core::arch::x86::__m256i as Avx2M256i;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use core::arch::x86_64::__m256i as Avx2M256i;
 
 /// 256-bit byte membership class.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -275,8 +279,22 @@ impl MaskBranch {
     }
 
     #[inline]
+    fn is_valid(&self) -> bool {
+        (1..=256).contains(&self.width)
+            && self.singles.iter().all(|&(s, _)| (s as usize) < self.width)
+            && self
+                .classes
+                .iter()
+                .all(|&(s, _, _)| (s as usize) < self.width)
+            && self
+                .scalar_terms
+                .iter()
+                .all(|&(s, _)| (s as usize) < self.width)
+    }
+
+    #[inline]
     fn eval_scalar_at(&self, hay: &[u8], pos: usize) -> bool {
-        if pos + self.width > hay.len() {
+        if self.width == 0 || pos > hay.len() || hay.len() - pos < self.width {
             return false;
         }
         for &(shift, b) in &self.singles {
@@ -338,7 +356,7 @@ impl JsonMask {
     /// and sufficient for settlement).
     #[must_use]
     pub fn from_branches(branches: Vec<MaskBranch>, decides: bool) -> Option<Self> {
-        if branches.is_empty() {
+        if branches.is_empty() || branches.iter().any(|b| !b.is_valid()) {
             return None;
         }
         let mut max_shift = 0usize;
@@ -573,20 +591,28 @@ impl JsonMask {
                 let mut acc_lo = _mm256_set1_epi8(-1);
                 let mut acc_hi = _mm256_set1_epi8(-1);
 
-                for &(shift, byte) in &b.singles {
+                for (idx, &(shift, byte)) in b.singles.iter().enumerate() {
                     let p = ptr.add(shift as usize);
                     let v0 = _mm256_loadu_si256(p as *const __m256i);
                     let v1 = _mm256_loadu_si256(p.add(32) as *const __m256i);
                     let k = _mm256_set1_epi8(byte as i8);
                     acc_lo = _mm256_and_si256(acc_lo, _mm256_cmpeq_epi8(v0, k));
                     acc_hi = _mm256_and_si256(acc_hi, _mm256_cmpeq_epi8(v1, k));
+                    if idx >= 1 {
+                        let or_all = _mm256_or_si256(acc_lo, acc_hi);
+                        if _mm256_testz_si256(or_all, or_all) == 1 {
+                            continue 'branch;
+                        }
+                    }
                 }
 
-                if !b.classes.is_empty() {
+                if b.singles.len() == 1 && !b.classes.is_empty() {
                     let or_all = _mm256_or_si256(acc_lo, acc_hi);
                     if _mm256_testz_si256(or_all, or_all) == 1 {
                         continue 'branch;
                     }
+                }
+                if !b.classes.is_empty() {
                     for &(shift, ref lo, ref hi) in &b.classes {
                         let p = ptr.add(shift as usize);
                         let v0 = _mm256_loadu_si256(p as *const __m256i);
@@ -669,7 +695,7 @@ impl JsonMask {
                 let mut a2 = _mm_set1_epi8(-1);
                 let mut a3 = _mm_set1_epi8(-1);
 
-                for &(shift, byte) in &b.singles {
+                for (idx, &(shift, byte)) in b.singles.iter().enumerate() {
                     let p = ptr.add(shift as usize);
                     let k = _mm_set1_epi8(byte as i8);
                     a0 = _mm_and_si128(a0, _mm_cmpeq_epi8(_mm_loadu_si128(p as *const __m128i), k));
@@ -685,13 +711,21 @@ impl JsonMask {
                         a3,
                         _mm_cmpeq_epi8(_mm_loadu_si128(p.add(48) as *const __m128i), k),
                     );
+                    if idx >= 1 {
+                        let any = _mm_or_si128(_mm_or_si128(a0, a1), _mm_or_si128(a2, a3));
+                        if _mm_testz_si128(any, any) == 1 {
+                            continue 'branch;
+                        }
+                    }
                 }
 
-                if !b.classes.is_empty() {
+                if b.singles.len() == 1 && !b.classes.is_empty() {
                     let any = _mm_or_si128(_mm_or_si128(a0, a1), _mm_or_si128(a2, a3));
                     if _mm_testz_si128(any, any) == 1 {
                         continue 'branch;
                     }
+                }
+                if !b.classes.is_empty() {
                     for &(shift, ref lo, ref hi) in &b.classes {
                         let p = ptr.add(shift as usize);
                         let lo_tbl = _mm_loadu_si128(lo.as_ptr() as *const __m128i);
@@ -785,19 +819,25 @@ impl JsonMask {
                 let mut a2 = vdupq_n_u8(0xFF);
                 let mut a3 = vdupq_n_u8(0xFF);
 
-                for &(shift, byte) in &b.singles {
+                for (idx, &(shift, byte)) in b.singles.iter().enumerate() {
                     let x = vld4q_u8(ptr.add(shift as usize));
                     let k = vdupq_n_u8(byte);
                     a0 = vandq_u8(a0, vceqq_u8(x.0, k));
                     a1 = vandq_u8(a1, vceqq_u8(x.1, k));
                     a2 = vandq_u8(a2, vceqq_u8(x.2, k));
                     a3 = vandq_u8(a3, vceqq_u8(x.3, k));
-                }
-
-                if !b.classes.is_empty() {
-                    if vmaxvq_u8(vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3))) == 0 {
+                    if idx >= 1 && vmaxvq_u8(vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3))) == 0 {
                         continue 'branch;
                     }
+                }
+
+                if b.singles.len() == 1
+                    && !b.classes.is_empty()
+                    && vmaxvq_u8(vorrq_u8(vorrq_u8(a0, a1), vorrq_u8(a2, a3))) == 0
+                {
+                    continue 'branch;
+                }
+                if !b.classes.is_empty() {
                     for &(shift, ref lo, ref hi) in &b.classes {
                         let x = vld4q_u8(ptr.add(shift as usize));
                         let lo_tbl = vld1q_u8(lo.as_ptr());
@@ -870,19 +910,25 @@ impl JsonMask {
                 let mut a2 = u8x16_splat(0xFF);
                 let mut a3 = u8x16_splat(0xFF);
 
-                for &(shift, byte) in &b.singles {
+                for (idx, &(shift, byte)) in b.singles.iter().enumerate() {
                     let p = ptr.add(shift as usize);
                     let k = u8x16_splat(byte);
                     a0 = v128_and(a0, u8x16_eq(v128_load(p as *const v128), k));
                     a1 = v128_and(a1, u8x16_eq(v128_load(p.add(16) as *const v128), k));
                     a2 = v128_and(a2, u8x16_eq(v128_load(p.add(32) as *const v128), k));
                     a3 = v128_and(a3, u8x16_eq(v128_load(p.add(48) as *const v128), k));
-                }
-
-                if !b.classes.is_empty() {
-                    if !v128_any_true(v128_or(v128_or(a0, a1), v128_or(a2, a3))) {
+                    if idx >= 1 && !v128_any_true(v128_or(v128_or(a0, a1), v128_or(a2, a3))) {
                         continue 'branch;
                     }
+                }
+
+                if b.singles.len() == 1
+                    && !b.classes.is_empty()
+                    && !v128_any_true(v128_or(v128_or(a0, a1), v128_or(a2, a3)))
+                {
+                    continue 'branch;
+                }
+                if !b.classes.is_empty() {
                     for &(shift, ref lo, ref hi) in &b.classes {
                         let p = ptr.add(shift as usize);
                         let lo_tbl = v128_load(lo.as_ptr() as *const v128);
@@ -1110,16 +1156,134 @@ impl JsonMask {
         target_feature = "sse2"
     ))]
     #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn eval_branch_rest_avx2(
+        b: &MaskBranch,
+        ptr: *const u8,
+        mut acc_lo: Avx2M256i,
+        mut acc_hi: Avx2M256i,
+        start_single: usize,
+    ) -> u64 {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
+        // SAFETY: caller guarantees AVX2 and read bounds `[0, 64 + max_shift)`.
+        unsafe {
+            for &(shift, byte) in b.singles.get_unchecked(start_single..) {
+                let p = ptr.add(shift as usize);
+                let v0 = _mm256_loadu_si256(p as *const __m256i);
+                let v1 = _mm256_loadu_si256(p.add(32) as *const __m256i);
+                let k = _mm256_set1_epi8(byte as i8);
+                acc_lo = _mm256_and_si256(acc_lo, _mm256_cmpeq_epi8(v0, k));
+                acc_hi = _mm256_and_si256(acc_hi, _mm256_cmpeq_epi8(v1, k));
+                let or_all = _mm256_or_si256(acc_lo, acc_hi);
+                if _mm256_testz_si256(or_all, or_all) == 1 {
+                    return 0;
+                }
+            }
+            if !b.classes.is_empty() {
+                let nibble_mask = _mm256_set1_epi8(0x0F);
+                let zero = _mm256_setzero_si256();
+                for &(shift, ref lo, ref hi) in &b.classes {
+                    let p = ptr.add(shift as usize);
+                    let v0 = _mm256_loadu_si256(p as *const __m256i);
+                    let v1 = _mm256_loadu_si256(p.add(32) as *const __m256i);
+                    let lo_tbl =
+                        _mm256_broadcastsi128_si256(_mm_loadu_si128(lo.as_ptr() as *const __m128i));
+                    let hi_tbl =
+                        _mm256_broadcastsi128_si256(_mm_loadu_si128(hi.as_ptr() as *const __m128i));
+                    let m0 = _mm256_and_si256(
+                        _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v0, nibble_mask)),
+                        _mm256_shuffle_epi8(
+                            hi_tbl,
+                            _mm256_and_si256(_mm256_srli_epi16(v0, 4), nibble_mask),
+                        ),
+                    );
+                    let m1 = _mm256_and_si256(
+                        _mm256_shuffle_epi8(lo_tbl, _mm256_and_si256(v1, nibble_mask)),
+                        _mm256_shuffle_epi8(
+                            hi_tbl,
+                            _mm256_and_si256(_mm256_srli_epi16(v1, 4), nibble_mask),
+                        ),
+                    );
+                    acc_lo = _mm256_andnot_si256(_mm256_cmpeq_epi8(m0, zero), acc_lo);
+                    acc_hi = _mm256_andnot_si256(_mm256_cmpeq_epi8(m1, zero), acc_hi);
+                    let or_all = _mm256_or_si256(acc_lo, acc_hi);
+                    if _mm256_testz_si256(or_all, or_all) == 1 {
+                        return 0;
+                    }
+                }
+            }
+            let m_lo = _mm256_movemask_epi8(acc_lo) as u32 as u64;
+            let m_hi = _mm256_movemask_epi8(acc_hi) as u32 as u64;
+            let mut acc = m_lo | (m_hi << 32);
+            if !b.scalar_terms.is_empty() && acc != 0 {
+                let mut m = acc;
+                while m != 0 {
+                    let lane = m.trailing_zeros() as usize;
+                    for &(shift, ref cls) in &b.scalar_terms {
+                        if !cls.contains(*ptr.add(lane + shift as usize)) {
+                            acc &= !(1u64 << lane);
+                            break;
+                        }
+                    }
+                    m &= m.wrapping_sub(1);
+                }
+            }
+            acc
+        }
+    }
+
+    #[cfg(all(
+        any(target_arch = "x86_64", target_arch = "x86"),
+        target_feature = "sse2"
+    ))]
+    #[target_feature(enable = "avx2")]
     unsafe fn find_first_avx2(&self, hay: &[u8]) -> Option<usize> {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
         let mut at = 0usize;
         let limit = hay.len() - self.max_shift;
-        while at + 64 <= limit {
-            // SAFETY: `at + 64 + self.max_shift <= hay.len()`.
-            let m = unsafe { self.eval_block64_avx2(hay.as_ptr().add(at)) };
-            if m != 0 {
-                return Some(at + m.trailing_zeros() as usize);
+        // SAFETY: AVX2 verified; `[0, limit + max_shift) <= hay.len()`.
+        unsafe {
+            if self.branches.len() == 1 && self.branches[0].singles.len() >= 2 {
+                let b = &self.branches[0];
+                let s0 = b.singles[0].0 as usize;
+                let k0 = _mm256_set1_epi8(b.singles[0].1 as i8);
+                let s1 = b.singles[1].0 as usize;
+                let k1 = _mm256_set1_epi8(b.singles[1].1 as i8);
+                let base = hay.as_ptr();
+                while at + 64 <= limit {
+                    let p = base.add(at);
+                    let acc_lo = _mm256_and_si256(
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(s0) as _), k0),
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(s1) as _), k1),
+                    );
+                    let acc_hi = _mm256_and_si256(
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(32 + s0) as _), k0),
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(32 + s1) as _), k1),
+                    );
+                    let or_all = _mm256_or_si256(acc_lo, acc_hi);
+                    if _mm256_testz_si256(or_all, or_all) == 0 {
+                        let m = Self::eval_branch_rest_avx2(b, p, acc_lo, acc_hi, 2);
+                        if m != 0 {
+                            return Some(at + m.trailing_zeros() as usize);
+                        }
+                    }
+                    at += 64;
+                }
+            } else {
+                while at + 64 <= limit {
+                    let m = self.eval_block64_avx2(hay.as_ptr().add(at));
+                    if m != 0 {
+                        return Some(at + m.trailing_zeros() as usize);
+                    }
+                    at += 64;
+                }
             }
-            at += 64;
         }
         let end = hay.len() - self.min_width + 1;
         (at..end).find(|&pos| self.eval_scalar_at(hay, pos))
@@ -1284,9 +1448,9 @@ impl JsonMask {
         while start < end && matches!(buf[start], b' ' | b'\t') {
             start += 1;
         }
-        if start < end {
+        if hit >= start && hit < end {
             let line = &buf[start..end];
-            let hit_off = hit.saturating_sub(start);
+            let hit_off = hit - start;
             if on_hit(line, hit_off) {
                 *next_min_pos = line_end.saturating_add(1).min(buf.len());
             }
@@ -1341,6 +1505,9 @@ impl JsonMask {
                         }
                     }
                     at += 128;
+                    if next_min_pos > at {
+                        at = next_min_pos;
+                    }
                 }
                 while at + 64 <= limit {
                     let p = base.add(at);
@@ -1357,6 +1524,9 @@ impl JsonMask {
                         }
                     }
                     at += 64;
+                    if next_min_pos > at {
+                        at = next_min_pos;
+                    }
                 }
             } else if (2..=4).contains(&self.branches.len())
                 && self.branches.iter().all(|b| b.singles.len() >= 2)
@@ -1403,6 +1573,9 @@ impl JsonMask {
                         m &= m.wrapping_sub(1);
                     }
                     at += 64;
+                    if next_min_pos > at {
+                        at = next_min_pos;
+                    }
                 }
             } else {
                 while at + 64 <= limit {
@@ -1415,6 +1588,9 @@ impl JsonMask {
                         m &= m.wrapping_sub(1);
                     }
                     at += 64;
+                    if next_min_pos > at {
+                        at = next_min_pos;
+                    }
                 }
             }
         }
@@ -1430,20 +1606,64 @@ impl JsonMask {
     where
         F: FnMut(&[u8], usize) -> bool,
     {
+        #[cfg(target_arch = "x86")]
+        use core::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use core::arch::x86_64::*;
         let mut at = 0usize;
         let mut next_min_pos = 0usize;
         let limit = buf.len() - self.max_shift;
-        while at + 64 <= limit {
-            // SAFETY: `at + 64 + self.max_shift <= buf.len()`.
-            let mut m = unsafe { self.eval_block64_avx2(buf.as_ptr().add(at)) };
-            while m != 0 {
-                let hit = at + m.trailing_zeros() as usize;
-                if hit >= next_min_pos {
-                    Self::dispatch_hit(buf, hit, &mut next_min_pos, on_hit);
+        // SAFETY: AVX2 verified; `[0, limit + max_shift) <= buf.len()`.
+        unsafe {
+            if self.branches.len() == 1 && self.branches[0].singles.len() >= 2 {
+                let b = &self.branches[0];
+                let s0 = b.singles[0].0 as usize;
+                let k0 = _mm256_set1_epi8(b.singles[0].1 as i8);
+                let s1 = b.singles[1].0 as usize;
+                let k1 = _mm256_set1_epi8(b.singles[1].1 as i8);
+                let base = buf.as_ptr();
+                while at + 64 <= limit {
+                    let p = base.add(at);
+                    let acc_lo = _mm256_and_si256(
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(s0) as _), k0),
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(s1) as _), k1),
+                    );
+                    let acc_hi = _mm256_and_si256(
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(32 + s0) as _), k0),
+                        _mm256_cmpeq_epi8(_mm256_loadu_si256(p.add(32 + s1) as _), k1),
+                    );
+                    let or_all = _mm256_or_si256(acc_lo, acc_hi);
+                    if _mm256_testz_si256(or_all, or_all) == 0 {
+                        let mut m = Self::eval_branch_rest_avx2(b, p, acc_lo, acc_hi, 2);
+                        while m != 0 {
+                            let hit = at + m.trailing_zeros() as usize;
+                            if hit >= next_min_pos {
+                                Self::dispatch_hit(buf, hit, &mut next_min_pos, on_hit);
+                            }
+                            m &= m.wrapping_sub(1);
+                        }
+                    }
+                    at += 64;
+                    if next_min_pos > at {
+                        at = next_min_pos;
+                    }
                 }
-                m &= m.wrapping_sub(1);
+            } else {
+                while at + 64 <= limit {
+                    let mut m = self.eval_block64_avx2(buf.as_ptr().add(at));
+                    while m != 0 {
+                        let hit = at + m.trailing_zeros() as usize;
+                        if hit >= next_min_pos {
+                            Self::dispatch_hit(buf, hit, &mut next_min_pos, on_hit);
+                        }
+                        m &= m.wrapping_sub(1);
+                    }
+                    at += 64;
+                    if next_min_pos > at {
+                        at = next_min_pos;
+                    }
+                }
             }
-            at += 64;
         }
         self.visit_lines_scalar(buf, at, next_min_pos, on_hit);
     }
@@ -1471,6 +1691,9 @@ impl JsonMask {
                 m &= m.wrapping_sub(1);
             }
             at += 64;
+            if next_min_pos > at {
+                at = next_min_pos;
+            }
         }
         self.visit_lines_scalar(buf, at, next_min_pos, on_hit);
     }
@@ -1494,6 +1717,9 @@ impl JsonMask {
                 m &= m.wrapping_sub(1);
             }
             at += 64;
+            if next_min_pos > at {
+                at = next_min_pos;
+            }
         }
         self.visit_lines_scalar(buf, at, next_min_pos, on_hit);
     }
@@ -1517,6 +1743,9 @@ impl JsonMask {
                 m &= m.wrapping_sub(1);
             }
             at += 64;
+            if next_min_pos > at {
+                at = next_min_pos;
+            }
         }
         self.visit_lines_scalar(buf, at, next_min_pos, on_hit);
     }
@@ -1565,14 +1794,38 @@ pub fn extract_u64_after_key(line: &[u8], key_prefix: &[u8]) -> Option<u64> {
                 j += 1;
             }
             if j >= line.len() || !line[j].is_ascii_digit() {
-                return None;
+                i += 1;
+                continue;
             }
+            let num_start = j;
             let mut val: u64 = 0;
+            let mut overflow = false;
             while j < line.len() && line[j].is_ascii_digit() {
-                val = val
-                    .checked_mul(10)?
-                    .checked_add(u64::from(line[j] - b'0'))?;
-                j += 1;
+                if let Some(next) = val
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(u64::from(line[j] - b'0')))
+                {
+                    val = next;
+                    j += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+            if overflow {
+                i += 1;
+                continue;
+            }
+            let digits = j - num_start;
+            if digits > 1 && line[num_start] == b'0' {
+                i += 1;
+                continue;
+            }
+            if j < line.len()
+                && !matches!(line[j], b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n')
+            {
+                i += 1;
+                continue;
             }
             return Some(val);
         }
@@ -1817,5 +2070,57 @@ mod tests {
         let b_short = MaskBranch::literal(b"err").unwrap();
         let unprunable = JsonMask::from_branches(alloc::vec![b_lit, b_short], true).unwrap();
         assert!(unprunable.to_query_sigs512().is_none());
+    }
+
+    #[test]
+    fn from_branches_validates_width_and_shifts_and_scalar_eval_avoids_overflow() {
+        let bad_zero = MaskBranch {
+            singles: alloc::vec![(0, b'a')],
+            classes: Vec::new(),
+            scalar_terms: Vec::new(),
+            width: 0,
+        };
+        assert!(JsonMask::from_branches(alloc::vec![bad_zero], true).is_none());
+
+        let bad_wide = MaskBranch {
+            singles: alloc::vec![(0, b'a')],
+            classes: Vec::new(),
+            scalar_terms: Vec::new(),
+            width: 257,
+        };
+        assert!(JsonMask::from_branches(alloc::vec![bad_wide], true).is_none());
+
+        let bad_shift = MaskBranch {
+            singles: alloc::vec![(4, b'a')],
+            classes: Vec::new(),
+            scalar_terms: Vec::new(),
+            width: 4,
+        };
+        assert!(JsonMask::from_branches(alloc::vec![bad_shift], true).is_none());
+
+        let ok_branch = MaskBranch::literal(b"abcd").unwrap();
+        assert!(!ok_branch.eval_scalar_at(b"abcd", usize::MAX));
+    }
+
+    #[test]
+    fn dispatch_hit_and_extract_u64_edge_cases() {
+        let mask = JsonMask::literal(b" ").unwrap();
+        let mut hits = 0usize;
+        mask.for_each_matching_line(b"  {\"a\":1}\r\n", |line, off| {
+            hits += 1;
+            assert!(off < line.len());
+        });
+        assert_eq!(hits, 0, "whitespace before line start must not dispatch");
+
+        assert_eq!(extract_u64_after_key(br#"{"id":0123}"#, br#""id":"#), None);
+        assert_eq!(
+            extract_u64_after_key(br#"{"id":123abc}"#, br#""id":"#),
+            None
+        );
+        assert_eq!(extract_u64_after_key(br#"{"id":0}"#, br#""id":"#), Some(0));
+        assert_eq!(
+            extract_u64_after_key(br#"{"msg":"\"id\":bad","id":42}"#, br#""id":"#),
+            Some(42)
+        );
     }
 }

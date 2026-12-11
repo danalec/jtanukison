@@ -780,9 +780,23 @@ fn write_quoted_generic<const COLON: bool>(out: &mut RawBuf<'_>, s: &str) {
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-#[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
-unsafe fn serialize_value_avx512<const PRETTY: bool>(
+#[inline(always)]
+unsafe fn write_quoted_mode<const COLON: bool, const AVX512: bool>(out: &mut RawBuf<'_>, s: &str) {
+    if AVX512 {
+        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+        // SAFETY: `AVX512` is only true inside `serialize_value_avx512`, which holds the AVX-512 contract.
+        unsafe {
+            write_quoted_avx512::<COLON>(out, s);
+        }
+        #[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+        write_quoted_generic::<COLON>(out, s);
+    } else {
+        write_quoted_generic::<COLON>(out, s);
+    }
+}
+
+#[inline(always)]
+unsafe fn serialize_value_impl<const PRETTY: bool, const AVX512: bool>(
     out: &mut RawBuf<'_>,
     v: Value,
     arena: &Arena,
@@ -796,8 +810,8 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
         Value::Number(Number::U64(u)) => out.write_u64_raw(u),
         Value::Number(Number::F64(f)) => out.write_f64_raw(f),
         Value::String(idx) => {
-            // SAFETY: AVX-512BW enabled; `idx < strings.len()`.
-            unsafe { write_quoted_avx512::<false>(out, strings.get_unchecked(idx)) };
+            // SAFETY: if `AVX512` is true, caller guarantees AVX-512BW + BMI2/POPCNT.
+            unsafe { write_quoted_mode::<false, AVX512>(out, &strings[idx]) };
         }
         Value::Array(idx) => {
             let items = arena.get_array(idx);
@@ -808,32 +822,51 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
             if !PRETTY {
                 // Tight homogeneous loops eliminate recursion & enum dispatch in hot arrays.
                 if matches!(items[0], Value::Number(Number::F64(_))) {
-                    out.ensure(items.len() * 41 + 64);
-                    // SAFETY: `ensure` reserved room for `[` + `items.len() * (',' + 40B)` + `]`.
-                    unsafe {
-                        let mut p = out.ptr;
-                        *p = b'[';
-                        p = p.add(1);
-                        let mut i = 0usize;
-                        while i < items.len() {
-                            if let Value::Number(Number::F64(f)) = *items.get_unchecked(i) {
-                                if i > 0 {
-                                    *p = b',';
-                                    p = p.add(1);
+                    if let Some(need) = items.len().checked_mul(41).and_then(|n| n.checked_add(64))
+                    {
+                        out.ensure(need);
+                        // SAFETY: `ensure` reserved room for `[` + `items.len() * (',' + 40B)` + `]`.
+                        unsafe {
+                            let mut p = out.ptr;
+                            *p = b'[';
+                            p = p.add(1);
+                            let mut i = 0usize;
+                            while i < items.len() {
+                                if let Value::Number(Number::F64(f)) = *items.get_unchecked(i) {
+                                    if i > 0 {
+                                        *p = b',';
+                                        p = p.add(1);
+                                    }
+                                    p = write_f64_raw(p, f);
+                                    i += 1;
+                                } else {
+                                    break;
                                 }
-                                p = write_f64_raw(p, f);
-                                i += 1;
-                            } else {
-                                break;
                             }
+                            out.ptr = p;
+                            while i < items.len() {
+                                if i > 0 {
+                                    out.write_byte(b',');
+                                }
+                                serialize_value_impl::<false, AVX512>(
+                                    out, items[i], arena, strings, indent,
+                                );
+                                i += 1;
+                            }
+                            out.write_byte(b']');
                         }
-                        out.ptr = p;
-                        while i < items.len() {
+                    } else {
+                        out.write_byte(b'[');
+                        for (i, &item) in items.iter().enumerate() {
                             if i > 0 {
                                 out.write_byte(b',');
                             }
-                            serialize_value_avx512::<false>(out, items[i], arena, strings, indent);
-                            i += 1;
+                            // SAFETY: matches outer `AVX512` contract.
+                            unsafe {
+                                serialize_value_impl::<false, AVX512>(
+                                    out, item, arena, strings, indent,
+                                );
+                            }
                         }
                         out.write_byte(b']');
                     }
@@ -841,7 +874,7 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                 }
                 if matches!(items[0], Value::Array(_)) {
                     // Tight loop for arrays of 2D/3D coordinate pairs (`canada.json` / `marine_ik.json`).
-                    out.ensure(items.len() * 128 + 64);
+                    out.ensure(items.len().min(4096).saturating_mul(64).saturating_add(64));
                     out.write_byte(b'[');
                     let mut i = 0usize;
                     while i < items.len() {
@@ -881,9 +914,11 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                         if i > 0 {
                             out.write_byte(b',');
                         }
-                        // SAFETY: AVX-512BW enabled.
+                        // SAFETY: matches outer `AVX512` contract.
                         unsafe {
-                            serialize_value_avx512::<false>(out, items[i], arena, strings, indent)
+                            serialize_value_impl::<false, AVX512>(
+                                out, items[i], arena, strings, indent,
+                            )
                         };
                         i += 1;
                     }
@@ -891,45 +926,64 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                     return;
                 }
                 if matches!(items[0], Value::Number(Number::I64(_) | Number::U64(_))) {
-                    out.ensure(items.len() * 24 + 32);
-                    // SAFETY: `ensure` reserved room for `[` + `items.len() * 24` + `]`.
-                    unsafe {
-                        let mut p = out.ptr;
-                        *p = b'[';
-                        p = p.add(1);
-                        let mut i = 0usize;
-                        while i < items.len() {
-                            match *items.get_unchecked(i) {
-                                Value::Number(Number::I64(n)) => {
-                                    if i > 0 {
-                                        *p = b',';
-                                        p = p.add(1);
+                    if let Some(need) = items.len().checked_mul(24).and_then(|n| n.checked_add(32))
+                    {
+                        out.ensure(need);
+                        // SAFETY: `ensure` reserved room for `[` + `items.len() * 24` + `]`.
+                        unsafe {
+                            let mut p = out.ptr;
+                            *p = b'[';
+                            p = p.add(1);
+                            let mut i = 0usize;
+                            while i < items.len() {
+                                match *items.get_unchecked(i) {
+                                    Value::Number(Number::I64(n)) => {
+                                        if i > 0 {
+                                            *p = b',';
+                                            p = p.add(1);
+                                        }
+                                        if n < 0 {
+                                            *p = b'-';
+                                            p = p.add(1);
+                                        }
+                                        p = write_u64_ptr(p, n.unsigned_abs());
+                                        i += 1;
                                     }
-                                    if n < 0 {
-                                        *p = b'-';
-                                        p = p.add(1);
+                                    Value::Number(Number::U64(n)) => {
+                                        if i > 0 {
+                                            *p = b',';
+                                            p = p.add(1);
+                                        }
+                                        p = write_u64_ptr(p, n);
+                                        i += 1;
                                     }
-                                    p = write_u64_ptr(p, n.unsigned_abs());
-                                    i += 1;
+                                    _ => break,
                                 }
-                                Value::Number(Number::U64(n)) => {
-                                    if i > 0 {
-                                        *p = b',';
-                                        p = p.add(1);
-                                    }
-                                    p = write_u64_ptr(p, n);
-                                    i += 1;
-                                }
-                                _ => break,
                             }
+                            out.ptr = p;
+                            while i < items.len() {
+                                if i > 0 {
+                                    out.write_byte(b',');
+                                }
+                                serialize_value_impl::<false, AVX512>(
+                                    out, items[i], arena, strings, indent,
+                                );
+                                i += 1;
+                            }
+                            out.write_byte(b']');
                         }
-                        out.ptr = p;
-                        while i < items.len() {
+                    } else {
+                        out.write_byte(b'[');
+                        for (i, &item) in items.iter().enumerate() {
                             if i > 0 {
                                 out.write_byte(b',');
                             }
-                            serialize_value_avx512::<false>(out, items[i], arena, strings, indent);
-                            i += 1;
+                            // SAFETY: matches outer `AVX512` contract.
+                            unsafe {
+                                serialize_value_impl::<false, AVX512>(
+                                    out, item, arena, strings, indent,
+                                );
+                            }
                         }
                         out.write_byte(b']');
                     }
@@ -943,10 +997,8 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                             if i > 0 {
                                 out.write_byte(b',');
                             }
-                            // SAFETY: AVX-512BW enabled; `s_idx < strings.len()`.
-                            unsafe {
-                                write_quoted_avx512::<false>(out, strings.get_unchecked(s_idx))
-                            };
+                            // SAFETY: matches outer `AVX512` contract.
+                            unsafe { write_quoted_mode::<false, AVX512>(out, &strings[s_idx]) };
                             i += 1;
                         } else {
                             break;
@@ -956,9 +1008,11 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                         if i > 0 {
                             out.write_byte(b',');
                         }
-                        // SAFETY: AVX-512BW enabled.
+                        // SAFETY: matches outer `AVX512` contract.
                         unsafe {
-                            serialize_value_avx512::<false>(out, items[i], arena, strings, indent)
+                            serialize_value_impl::<false, AVX512>(
+                                out, items[i], arena, strings, indent,
+                            )
                         };
                         i += 1;
                     }
@@ -970,8 +1024,10 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                     if i > 0 {
                         out.write_byte(b',');
                     }
-                    // SAFETY: AVX-512BW enabled.
-                    unsafe { serialize_value_avx512::<false>(out, item, arena, strings, indent) };
+                    // SAFETY: matches outer `AVX512` contract.
+                    unsafe {
+                        serialize_value_impl::<false, AVX512>(out, item, arena, strings, indent)
+                    };
                 }
                 out.write_byte(b']');
             } else {
@@ -981,9 +1037,9 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                         out.write_bytes_short(b",\n");
                     }
                     push_indent_raw(out, indent + 1);
-                    // SAFETY: AVX-512BW enabled.
+                    // SAFETY: matches outer `AVX512` contract.
                     unsafe {
-                        serialize_value_avx512::<true>(out, item, arena, strings, indent + 1)
+                        serialize_value_impl::<true, AVX512>(out, item, arena, strings, indent + 1)
                     };
                 }
                 out.write_byte(b'\n');
@@ -1005,8 +1061,8 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                         out.write_byte(b',');
                     }
                     first = false;
-                    // SAFETY: AVX-512BW enabled; `k_idx < strings.len()`.
-                    unsafe { write_quoted_avx512::<true>(out, strings.get_unchecked(k_idx)) };
+                    // SAFETY: matches outer `AVX512` contract.
+                    unsafe { write_quoted_mode::<true, AVX512>(out, &strings[k_idx]) };
                     match val {
                         Value::Null => out.write_bytes_short(b"null"),
                         Value::Bool(b) => out.write_bytes_short(if b { b"true" } else { b"false" }),
@@ -1014,19 +1070,17 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                         Value::Number(Number::U64(n)) => out.write_u64_raw(n),
                         Value::Number(Number::F64(f)) => out.write_f64_raw(f),
                         Value::String(s_idx) => {
-                            // SAFETY: AVX-512BW enabled; `s_idx < strings.len()`.
-                            unsafe {
-                                write_quoted_avx512::<false>(out, strings.get_unchecked(s_idx))
-                            };
+                            // SAFETY: matches outer `AVX512` contract.
+                            unsafe { write_quoted_mode::<false, AVX512>(out, &strings[s_idx]) };
                         }
                         Value::Array(sub_idx) => {
                             let sub = arena.get_array(sub_idx);
                             if sub.is_empty() {
                                 out.write_bytes_short(b"[]");
                             } else {
-                                // SAFETY: AVX-512BW enabled.
+                                // SAFETY: matches outer `AVX512` contract.
                                 unsafe {
-                                    serialize_value_avx512::<false>(
+                                    serialize_value_impl::<false, AVX512>(
                                         out, val, arena, strings, indent,
                                     )
                                 };
@@ -1037,9 +1091,9 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                             if sub.is_empty() {
                                 out.write_bytes_short(b"{}");
                             } else {
-                                // SAFETY: AVX-512BW enabled.
+                                // SAFETY: matches outer `AVX512` contract.
                                 unsafe {
-                                    serialize_value_avx512::<false>(
+                                    serialize_value_impl::<false, AVX512>(
                                         out, val, arena, strings, indent,
                                     )
                                 };
@@ -1055,11 +1109,13 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
                         out.write_bytes_short(b",\n");
                     }
                     push_indent_raw(out, indent + 1);
-                    // SAFETY: AVX-512BW enabled; `k_idx < strings.len()`.
-                    unsafe { write_quoted_avx512::<true>(out, strings.get_unchecked(k_idx)) };
+                    // SAFETY: matches outer `AVX512` contract.
+                    unsafe { write_quoted_mode::<true, AVX512>(out, &strings[k_idx]) };
                     out.write_byte(b' ');
-                    // SAFETY: AVX-512BW enabled.
-                    unsafe { serialize_value_avx512::<true>(out, val, arena, strings, indent + 1) };
+                    // SAFETY: matches outer `AVX512` contract.
+                    unsafe {
+                        serialize_value_impl::<true, AVX512>(out, val, arena, strings, indent + 1)
+                    };
                 }
                 out.write_byte(b'\n');
                 push_indent_raw(out, indent);
@@ -1069,6 +1125,19 @@ unsafe fn serialize_value_avx512<const PRETTY: bool>(
     }
 }
 
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[target_feature(enable = "avx512f,avx512bw,bmi1,bmi2,lzcnt,popcnt")]
+unsafe fn serialize_value_avx512<const PRETTY: bool>(
+    out: &mut RawBuf<'_>,
+    v: Value,
+    arena: &Arena,
+    strings: &[alloc::string::String],
+    indent: usize,
+) {
+    // SAFETY: AVX-512BW + BMI1/2 + LZCNT + POPCNT established by outer contract.
+    unsafe { serialize_value_impl::<PRETTY, true>(out, v, arena, strings, indent) };
+}
+
 fn serialize_value_generic<const PRETTY: bool>(
     out: &mut RawBuf<'_>,
     v: Value,
@@ -1076,100 +1145,8 @@ fn serialize_value_generic<const PRETTY: bool>(
     strings: &[alloc::string::String],
     indent: usize,
 ) {
-    match v {
-        Value::Null => out.write_bytes_short(b"null"),
-        Value::Bool(b) => out.write_bytes_short(if b { b"true" } else { b"false" }),
-        Value::Number(Number::I64(i)) => out.write_i64_raw(i),
-        Value::Number(Number::U64(u)) => out.write_u64_raw(u),
-        Value::Number(Number::F64(f)) => out.write_f64_raw(f),
-        Value::String(idx) => write_quoted_generic::<false>(out, &strings[idx]),
-        Value::Array(idx) => {
-            let items = arena.get_array(idx);
-            if items.is_empty() {
-                out.write_bytes_short(b"[]");
-                return;
-            }
-            if !PRETTY {
-                if matches!(items[0], Value::Number(Number::F64(_))) {
-                    out.write_byte(b'[');
-                    out.ensure(items.len() * 26 + 40);
-                    let mut i = 0usize;
-                    while i < items.len() {
-                        if let Value::Number(Number::F64(f)) = items[i] {
-                            if i > 0 {
-                                out.write_byte(b',');
-                            }
-                            out.write_f64_raw(f);
-                            i += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                    while i < items.len() {
-                        if i > 0 {
-                            out.write_byte(b',');
-                        }
-                        serialize_value_generic::<false>(out, items[i], arena, strings, indent);
-                        i += 1;
-                    }
-                    out.write_byte(b']');
-                    return;
-                }
-                out.write_byte(b'[');
-                for (i, &item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.write_byte(b',');
-                    }
-                    serialize_value_generic::<false>(out, item, arena, strings, indent);
-                }
-                out.write_byte(b']');
-            } else {
-                out.write_bytes_short(b"[\n");
-                for (i, &item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out.write_bytes_short(b",\n");
-                    }
-                    push_indent_raw(out, indent + 1);
-                    serialize_value_generic::<true>(out, item, arena, strings, indent + 1);
-                }
-                out.write_byte(b'\n');
-                push_indent_raw(out, indent);
-                out.write_byte(b']');
-            }
-        }
-        Value::Object(idx) => {
-            let obj = arena.get_object(idx);
-            if obj.is_empty() {
-                out.write_bytes_short(b"{}");
-                return;
-            }
-            if !PRETTY {
-                out.write_byte(b'{');
-                for (i, (&k_idx, &val)) in obj.iter().enumerate() {
-                    if i > 0 {
-                        out.write_byte(b',');
-                    }
-                    write_quoted_generic::<true>(out, &strings[k_idx]);
-                    serialize_value_generic::<false>(out, val, arena, strings, indent);
-                }
-                out.write_byte(b'}');
-            } else {
-                out.write_bytes_short(b"{\n");
-                for (i, (&k_idx, &val)) in obj.iter().enumerate() {
-                    if i > 0 {
-                        out.write_bytes_short(b",\n");
-                    }
-                    push_indent_raw(out, indent + 1);
-                    write_quoted_generic::<true>(out, &strings[k_idx]);
-                    out.write_byte(b' ');
-                    serialize_value_generic::<true>(out, val, arena, strings, indent + 1);
-                }
-                out.write_byte(b'\n');
-                push_indent_raw(out, indent);
-                out.write_byte(b'}');
-            }
-        }
-    }
+    // SAFETY: `AVX512 = false` requires no target features.
+    unsafe { serialize_value_impl::<PRETTY, false>(out, v, arena, strings, indent) };
 }
 
 /// Serialize `v` inside `arena` directly into `out` (appending to `out`).
@@ -1324,7 +1301,6 @@ unsafe fn serialize_tape_node<const AVX512: bool>(
             }
             TAG_ARRAY => {
                 let end = (w as u32) as usize;
-                let count = ((w >> 32) & LEN28_MASK) as usize;
                 if idx + 1 >= end {
                     out.write_bytes_short(b"[]");
                     return end;
@@ -1332,31 +1308,61 @@ unsafe fn serialize_tape_node<const AVX512: bool>(
                 let mut cur = idx + 1;
                 let first_tag = *words.get_unchecked(cur) >> 60;
                 if first_tag == TAG_F64 {
-                    out.ensure(count * 41 + 64);
-                    let mut p = out.ptr;
-                    *p = b'[';
-                    p = p.add(1);
-                    let mut first = true;
-                    while cur < end && (*words.get_unchecked(cur) >> 60) == TAG_F64 {
-                        if !first {
-                            *p = b',';
-                            p = p.add(1);
+                    let max_items = end.saturating_sub(cur) / 2;
+                    if let Some(need) = max_items.checked_mul(41).and_then(|n| n.checked_add(64)) {
+                        out.ensure(need);
+                        let mut p = out.ptr;
+                        *p = b'[';
+                        p = p.add(1);
+                        let mut first = true;
+                        while cur < end && (*words.get_unchecked(cur) >> 60) == TAG_F64 {
+                            if !first {
+                                *p = b',';
+                                p = p.add(1);
+                            }
+                            first = false;
+                            p = write_f64_raw(p, f64::from_bits(*words.get_unchecked(cur + 1)));
+                            cur += 2;
                         }
-                        first = false;
-                        p = write_f64_raw(p, f64::from_bits(*words.get_unchecked(cur + 1)));
-                        cur += 2;
+                        out.ptr = p;
+                        while cur < end {
+                            out.write_byte(b',');
+                            cur = serialize_tape_node::<AVX512>(
+                                out,
+                                words,
+                                cur,
+                                input_bytes,
+                                string_buf,
+                            );
+                        }
+                        out.write_byte(b']');
+                    } else {
+                        out.write_byte(b'[');
+                        let mut first = true;
+                        while cur < end {
+                            if !first {
+                                out.write_byte(b',');
+                            }
+                            first = false;
+                            cur = serialize_tape_node::<AVX512>(
+                                out,
+                                words,
+                                cur,
+                                input_bytes,
+                                string_buf,
+                            );
+                        }
+                        out.write_byte(b']');
                     }
-                    out.ptr = p;
-                    while cur < end {
-                        out.write_byte(b',');
-                        cur =
-                            serialize_tape_node::<AVX512>(out, words, cur, input_bytes, string_buf);
-                    }
-                    out.write_byte(b']');
                     return end;
                 }
                 if first_tag == TAG_ARRAY {
-                    out.ensure(count * 128 + 64);
+                    out.ensure(
+                        end.saturating_sub(cur)
+                            .min(4096)
+                            .saturating_mul(64)
+                            .saturating_add(64),
+                    );
                     out.write_byte(b'[');
                     let mut first = true;
                     while cur < end {
@@ -1406,36 +1412,61 @@ unsafe fn serialize_tape_node<const AVX512: bool>(
                     return end;
                 }
                 if first_tag == TAG_I64_INLINE {
-                    out.ensure(count * 24 + 32);
-                    let mut p = out.ptr;
-                    *p = b'[';
-                    p = p.add(1);
-                    let mut first = true;
-                    while cur < end {
-                        let ew = *words.get_unchecked(cur);
-                        if (ew >> 60) != TAG_I64_INLINE {
-                            break;
+                    let max_items = end.saturating_sub(cur);
+                    if let Some(need) = max_items.checked_mul(24).and_then(|n| n.checked_add(32)) {
+                        out.ensure(need);
+                        let mut p = out.ptr;
+                        *p = b'[';
+                        p = p.add(1);
+                        let mut first = true;
+                        while cur < end {
+                            let ew = *words.get_unchecked(cur);
+                            if (ew >> 60) != TAG_I64_INLINE {
+                                break;
+                            }
+                            if !first {
+                                *p = b',';
+                                p = p.add(1);
+                            }
+                            first = false;
+                            let n = ((ew as i64) << 4) >> 4;
+                            if n < 0 {
+                                *p = b'-';
+                                p = p.add(1);
+                            }
+                            p = write_u64_ptr(p, n.unsigned_abs());
+                            cur += 1;
                         }
-                        if !first {
-                            *p = b',';
-                            p = p.add(1);
+                        out.ptr = p;
+                        while cur < end {
+                            out.write_byte(b',');
+                            cur = serialize_tape_node::<AVX512>(
+                                out,
+                                words,
+                                cur,
+                                input_bytes,
+                                string_buf,
+                            );
                         }
-                        first = false;
-                        let n = ((ew as i64) << 4) >> 4;
-                        if n < 0 {
-                            *p = b'-';
-                            p = p.add(1);
+                        out.write_byte(b']');
+                    } else {
+                        out.write_byte(b'[');
+                        let mut first = true;
+                        while cur < end {
+                            if !first {
+                                out.write_byte(b',');
+                            }
+                            first = false;
+                            cur = serialize_tape_node::<AVX512>(
+                                out,
+                                words,
+                                cur,
+                                input_bytes,
+                                string_buf,
+                            );
                         }
-                        p = write_u64_ptr(p, n.unsigned_abs());
-                        cur += 1;
+                        out.write_byte(b']');
                     }
-                    out.ptr = p;
-                    while cur < end {
-                        out.write_byte(b',');
-                        cur =
-                            serialize_tape_node::<AVX512>(out, words, cur, input_bytes, string_buf);
-                    }
-                    out.write_byte(b']');
                     return end;
                 }
                 out.write_byte(b'[');
@@ -1709,5 +1740,13 @@ mod tests {
             };
             assert_eq!(core::str::from_utf8(&buf).unwrap(), want, "v={v:?}");
         }
+    }
+
+    #[test]
+    #[should_panic]
+    fn serialize_value_out_of_bounds_string_index_panics_safely() {
+        let mut a = Arena::new();
+        a.set_root(Value::String(999_999));
+        let _ = crate::to_string(a.root(), &a);
     }
 }

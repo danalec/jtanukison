@@ -2,7 +2,7 @@
 
 //! Streaming and NDJSON layer for jtanukison.
 //!
-//! The [`parse`] entry point is the right tool when the
+//! The [`parse`](crate::parse) entry point is the right tool when the
 //! whole document is in memory. Real streaming workloads are not:
 //! manifests are appended to as new tensors are produced, log streams
 //! roll forever, and a sidecar JSONL dump of a multi-gigabyte model
@@ -72,8 +72,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::str;
 
-use super::byte_scan::find_document_end;
-use super::parser::{JsonParseError, parse};
+use super::byte_scan::{find_document_end, find_document_end_finish};
+use super::index_parser::{ParserScratch, parse_with_scratch};
+use super::parser::JsonParseError;
 use super::value::Arena;
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -117,6 +118,7 @@ pub struct StreamParser {
     buf: Vec<u8>,
     /// Position in `buf` where the next document starts.
     pos: usize,
+    scratch: ParserScratch,
 }
 
 impl StreamParser {
@@ -125,6 +127,7 @@ impl StreamParser {
         Self {
             buf: Vec::new(),
             pos: 0,
+            scratch: ParserScratch::new(),
         }
     }
 
@@ -189,6 +192,10 @@ impl StreamParser {
             let doc_str = match str::from_utf8(doc) {
                 Ok(s) => s,
                 Err(_) => {
+                    if self.pos == self.buf.len() {
+                        self.buf.clear();
+                        self.pos = 0;
+                    }
                     return Err(JsonParseError {
                         message: String::from("Invalid UTF-8 in stream input"),
                         line: 1,
@@ -196,9 +203,63 @@ impl StreamParser {
                     });
                 }
             };
-            let arena = parse(doc_str)?;
-            return Ok(Some(arena));
+            let res = parse_with_scratch(doc_str, &mut self.scratch);
+            if self.pos == self.buf.len() {
+                self.buf.clear();
+                self.pos = 0;
+            }
+            return Ok(Some(res?));
         }
+    }
+
+    /// Flush any trailing bytes at end-of-stream (such as a final bare number
+    /// without trailing newline/delimiter or truncated trailing JSON).
+    ///
+    /// Returns `None` when the buffer is empty or contains only whitespace.
+    pub fn finish(&mut self) -> Option<Result<Arena, JsonParseError>> {
+        while self.pos < self.buf.len()
+            && matches!(self.buf[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+            return None;
+        }
+        let end = find_document_end_finish(&self.buf[self.pos..]);
+        let slice = match end {
+            Some(e) => {
+                let s = &self.buf[self.pos..self.pos + e];
+                self.pos += e;
+                s
+            }
+            None => {
+                let s = &self.buf[self.pos..];
+                self.pos = self.buf.len();
+                s
+            }
+        };
+        let doc_str = match str::from_utf8(slice) {
+            Ok(s) => s,
+            Err(_) => {
+                if self.pos >= self.buf.len() {
+                    self.buf.clear();
+                    self.pos = 0;
+                }
+                return Some(Err(JsonParseError {
+                    message: String::from("Invalid UTF-8 in stream input"),
+                    line: 1,
+                    col: 1,
+                }));
+            }
+        };
+        let res = parse_with_scratch(doc_str, &mut self.scratch);
+        if self.pos >= self.buf.len() {
+            self.buf.clear();
+            self.pos = 0;
+        }
+        Some(res)
     }
 
     /// Consume the parser and return the carry-over buffer.
@@ -247,38 +308,39 @@ impl core::fmt::Debug for StreamParser {
 pub struct NdJsonIter<'a> {
     input: &'a str,
     pos: usize,
+    scratch: ParserScratch,
 }
 
 impl<'a> Iterator for NdJsonIter<'a> {
     type Item = Result<Arena, JsonParseError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // Skip leading horizontal whitespace (NOT newlines: a
-        // newline is the line terminator, and the caller is
-        // expected to have one document per line).
-        while self.pos < self.input.len()
-            && matches!(self.input.as_bytes()[self.pos], b' ' | b'\t' | b'\r')
-        {
-            self.pos += 1;
+        loop {
+            // Skip leading horizontal whitespace (NOT newlines: a
+            // newline is the line terminator, and the caller is
+            // expected to have one document per line).
+            while self.pos < self.input.len()
+                && matches!(self.input.as_bytes()[self.pos], b' ' | b'\t' | b'\r')
+            {
+                self.pos += 1;
+            }
+            if self.pos >= self.input.len() {
+                return None;
+            }
+            // Find the next newline using SIMD `memchr_newline`.
+            let rest = &self.input[self.pos..];
+            let line_end =
+                crate::tesla::prefilter::memchr_newline(rest.as_bytes()).unwrap_or(rest.len());
+            let line = &rest[..line_end];
+            // Strip a trailing CR for CRLF input.
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            // Advance past the line and, if we found a newline, past
+            // the newline itself.
+            self.pos += line_end + if line_end < rest.len() { 1 } else { 0 };
+            if !line.is_empty() {
+                return Some(parse_with_scratch(line, &mut self.scratch));
+            }
         }
-        if self.pos >= self.input.len() {
-            return None;
-        }
-        // Find the next newline using SIMD `memchr_newline`.
-        let rest = &self.input[self.pos..];
-        let line_end =
-            crate::tesla::prefilter::memchr_newline(rest.as_bytes()).unwrap_or(rest.len());
-        let line = &rest[..line_end];
-        // Strip a trailing CR for CRLF input.
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        // Advance past the line and, if we found a newline, past
-        // the newline itself.
-        self.pos += line_end + if line_end < rest.len() { 1 } else { 0 };
-        if line.is_empty() {
-            // Empty line (after CR strip): skip and recurse.
-            return self.next();
-        }
-        Some(parse(line))
     }
 }
 
@@ -293,7 +355,11 @@ impl<'a> Iterator for NdJsonIter<'a> {
 /// `no_std` + `alloc`. Allocation is limited to the arenas the
 /// parser produces (one per successful line).
 pub fn ndjson(input: &str) -> NdJsonIter<'_> {
-    NdJsonIter { input, pos: 0 }
+    NdJsonIter {
+        input,
+        pos: 0,
+        scratch: ParserScratch::new(),
+    }
 }
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -321,13 +387,20 @@ pub fn from_reader<R: std::io::Read>(
 ) -> impl Iterator<Item = Result<Arena, JsonParseError>> {
     let mut parser = StreamParser::new();
     let mut chunk = [0u8; 65536];
+    let mut eof = false;
     std::iter::from_fn(move || {
         loop {
             match parser.next() {
                 Ok(Some(arena)) => return Some(Ok(arena)),
                 Ok(None) => {
+                    if eof {
+                        return parser.finish();
+                    }
                     let n = match reader.read(&mut chunk) {
-                        Ok(0) => return None,
+                        Ok(0) => {
+                            eof = true;
+                            return parser.finish();
+                        }
                         Ok(n) => n,
                         Err(e) => {
                             return Some(Err(JsonParseError {
@@ -700,5 +773,42 @@ mod tests {
         assert_eq!(arenas.len(), 1);
         let arr = arenas[0].root().as_array(&arenas[0]).unwrap();
         assert_eq!(arr.len(), 5000);
+    }
+
+    #[test]
+    fn stream_parser_chunked_top_level_number_and_finish() {
+        let mut p = StreamParser::new();
+        p.feed(b"123");
+        assert!(
+            p.next().unwrap().is_none(),
+            "must wait for delimiter before splitting number"
+        );
+        p.feed(b"45");
+        assert!(
+            p.next().unwrap().is_none(),
+            "still waiting until delimiter or EOF"
+        );
+        let a = p.finish().expect("value at EOF").expect("valid integer");
+        assert_eq!(a.root().as_i64(), Some(12345));
+        assert!(p.finish().is_none());
+    }
+
+    #[test]
+    fn ndjson_handles_many_blank_lines_without_stack_overflow() {
+        let mut input = "\n".repeat(50_000);
+        input.push_str(r#"{"ok":true}"#);
+        let out: Vec<Arena> = ndjson(&input).collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(out.len(), 1);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn from_reader_trailing_number_without_newline() {
+        use std::io::Cursor;
+        let arenas: Vec<Arena> = from_reader(Cursor::new(b"42"))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(arenas.len(), 1);
+        assert_eq!(arenas[0].root().as_i64(), Some(42));
     }
 }

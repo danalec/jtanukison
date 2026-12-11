@@ -464,9 +464,66 @@ fn parse_bracket_selectors(
                         b'n' => key.push('\n'),
                         b'r' => key.push('\r'),
                         b't' => key.push('\t'),
+                        b'u' => {
+                            let after = i + 2;
+                            if bytes.len() < after + 4 {
+                                return Err(QueryError::InvalidPath(String::from(
+                                    "incomplete \\uXXXX escape in bracket key",
+                                )));
+                            }
+                            let cp = crate::index_parser::parse_hex4(&bytes[after..after + 4])
+                                .ok_or_else(|| {
+                                    QueryError::InvalidPath(String::from(
+                                        "invalid hex digit in \\uXXXX escape",
+                                    ))
+                                })?;
+                            if let Some(c) = char::from_u32(cp) {
+                                key.push(c);
+                                i = after + 4;
+                                chunk_start = i;
+                                continue;
+                            } else if (0xD800..=0xDBFF).contains(&cp) {
+                                if bytes.len() < after + 10
+                                    || bytes[after + 4] != b'\\'
+                                    || bytes[after + 5] != b'u'
+                                {
+                                    return Err(QueryError::InvalidPath(String::from(
+                                        "expected low surrogate after high surrogate in bracket key",
+                                    )));
+                                }
+                                let lo =
+                                    crate::index_parser::parse_hex4(&bytes[after + 6..after + 10])
+                                        .ok_or_else(|| {
+                                            QueryError::InvalidPath(String::from(
+                                                "invalid hex digit in low surrogate escape",
+                                            ))
+                                        })?;
+                                if !(0xDC00..=0xDFFF).contains(&lo) {
+                                    return Err(QueryError::InvalidPath(String::from(
+                                        "invalid low surrogate in bracket key",
+                                    )));
+                                }
+                                let full_cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+                                let c = char::from_u32(full_cp).ok_or_else(|| {
+                                    QueryError::InvalidPath(String::from(
+                                        "invalid surrogate pair in bracket key",
+                                    ))
+                                })?;
+                                key.push(c);
+                                i = after + 10;
+                                chunk_start = i;
+                                continue;
+                            } else {
+                                return Err(QueryError::InvalidPath(String::from(
+                                    "invalid unicode surrogate in bracket key",
+                                )));
+                            }
+                        }
                         _ => {
-                            key.push('\\');
-                            key.push(esc as char);
+                            return Err(QueryError::InvalidPath(format!(
+                                "invalid escape sequence '\\{}' in bracket key",
+                                s[i + 1..].chars().next().unwrap_or('?')
+                            )));
                         }
                     }
                     i += 2;
@@ -490,16 +547,12 @@ fn parse_bracket_selectors(
             i += 1;
             out.push(PathSelector::Wildcard);
         } else {
-            // Integer index or slice start:end(:step)
+            // Integer index or slice start:end(:step), allowing whitespace around ':'.
             let sel_start = i;
-            while i < bytes.len()
-                && !bytes[i].is_ascii_whitespace()
-                && bytes[i] != b','
-                && bytes[i] != b']'
-            {
+            while i < bytes.len() && bytes[i] != b',' && bytes[i] != b']' {
                 i += 1;
             }
-            let raw = &s[sel_start..i];
+            let raw = s[sel_start..i].trim();
             if raw.is_empty() {
                 return Err(QueryError::InvalidPath(String::from(
                     "empty selector inside '[...]'",
@@ -613,16 +666,49 @@ fn resolve_array_index(idx: isize, len: usize) -> Option<usize> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SliceIndexIter {
+    cur: isize,
+    end: isize,
+    step: isize,
+}
+
+impl Iterator for SliceIndexIter {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.step > 0 {
+            if self.cur >= self.end {
+                return None;
+            }
+            let out = self.cur as usize;
+            self.cur = self.cur.checked_add(self.step).unwrap_or(self.end);
+            Some(out)
+        } else {
+            if self.cur <= self.end {
+                return None;
+            }
+            let out = self.cur as usize;
+            self.cur = self.cur.checked_add(self.step).unwrap_or(self.end);
+            Some(out)
+        }
+    }
+}
+
 #[inline]
 fn eval_slice_indices(
     len: usize,
     start: Option<isize>,
     end: Option<isize>,
     step: isize,
-) -> Vec<usize> {
-    let mut indices = Vec::new();
+) -> SliceIndexIter {
     if step == 0 || len == 0 {
-        return indices;
+        return SliceIndexIter {
+            cur: 0,
+            end: 0,
+            step: 1,
+        };
     }
     let len_i = len as isize;
     let norm = |bound: Option<isize>, default: isize| -> isize {
@@ -638,21 +724,18 @@ fn eval_slice_indices(
         }
     };
     if step > 0 {
-        let mut s = norm(start, 0).clamp(0, len_i);
-        let e = norm(end, len_i).clamp(0, len_i);
-        while s < e {
-            indices.push(s as usize);
-            s += step;
+        SliceIndexIter {
+            cur: norm(start, 0).clamp(0, len_i),
+            end: norm(end, len_i).clamp(0, len_i),
+            step,
         }
     } else {
-        let mut s = norm(start, len_i - 1).clamp(-1, len_i - 1);
-        let e = norm(end, -len_i - 1).clamp(-1, len_i - 1);
-        while s > e {
-            indices.push(s as usize);
-            s += step;
+        SliceIndexIter {
+            cur: norm(start, len_i - 1).clamp(-1, len_i - 1),
+            end: norm(end, -len_i - 1).clamp(-1, len_i - 1),
+            step,
         }
     }
-    indices
 }
 
 fn eval_pointer<'a, N: QueryNode<'a>>(mut cur: N, pointer: &str) -> Result<N, QueryError> {
@@ -753,16 +836,18 @@ fn eval_selector<'a, N: QueryNode<'a>>(node: N, sel: &PathSelector, out: &mut Ve
     }
 }
 
-fn collect_descendants<'a, N: QueryNode<'a>>(node: N, out: &mut Vec<N>) {
-    out.push(node);
-    let mut children = Vec::new();
-    if node.is_object() {
-        node.push_object_values(&mut children);
-    } else if node.is_array() {
-        node.push_array_values(&mut children);
-    }
-    for child in children {
-        collect_descendants(child, out);
+fn collect_descendants<'a, N: QueryNode<'a>>(root: N, stack: &mut Vec<N>, out: &mut Vec<N>) {
+    stack.clear();
+    stack.push(root);
+    while let Some(node) = stack.pop() {
+        out.push(node);
+        let base = stack.len();
+        if node.is_object() {
+            node.push_object_values(stack);
+        } else if node.is_array() {
+            node.push_array_values(stack);
+        }
+        stack[base..].reverse();
     }
 }
 
@@ -770,6 +855,7 @@ fn eval_compiled_query<'a, N: QueryNode<'a>>(root: N, path: &CompiledJsonPath) -
     let mut cur = alloc::vec![root];
     let mut next = Vec::new();
     let mut desc = Vec::new();
+    let mut stack = Vec::new();
 
     for seg in path.segments() {
         next.clear();
@@ -823,7 +909,7 @@ fn eval_compiled_query<'a, N: QueryNode<'a>>(root: N, path: &CompiledJsonPath) -
             PathSegment::RecursiveField(key) => {
                 desc.clear();
                 for &node in &cur {
-                    collect_descendants(node, &mut desc);
+                    collect_descendants(node, &mut stack, &mut desc);
                 }
                 for &node in &desc {
                     if node.is_object()
@@ -836,7 +922,7 @@ fn eval_compiled_query<'a, N: QueryNode<'a>>(root: N, path: &CompiledJsonPath) -
             PathSegment::RecursiveWildcard => {
                 desc.clear();
                 for &node in &cur {
-                    collect_descendants(node, &mut desc);
+                    collect_descendants(node, &mut stack, &mut desc);
                 }
                 for &node in &desc {
                     if node.is_object() {
@@ -849,7 +935,7 @@ fn eval_compiled_query<'a, N: QueryNode<'a>>(root: N, path: &CompiledJsonPath) -
             PathSegment::RecursiveUnion(sels) => {
                 desc.clear();
                 for &node in &cur {
-                    collect_descendants(node, &mut desc);
+                    collect_descendants(node, &mut stack, &mut desc);
                 }
                 for &node in &desc {
                     for sel in sels {
@@ -909,7 +995,7 @@ fn step_tape_pointer<'t, 'a>(
     let w = cur.tape.words[cur.idx];
     let tag = w >> 60;
     if tag == TAG_OBJECT {
-        cur.get_first(tok)
+        cur.get(tok)
             .ok_or_else(|| QueryError::NoSuchField(String::from(tok)))
     } else if tag == TAG_ARRAY {
         let len = ((w >> 32) & LEN28_MASK) as usize;
@@ -1610,24 +1696,31 @@ where
     if b == b'{' {
         v.object_entries(|k, child| {
             let c_cur = child.into_inner();
+            let saved = c_cur.save_cursor();
+            let (_, cb) = LazyValue::from_cur(&mut *c_cur).peek_byte()?;
+            let is_container = cb == b'{' || cb == b'[';
             if k.as_ref() == target_key {
                 if rest.is_empty() {
-                    let (_, cb) = LazyValue::from_cur(&mut *c_cur).peek_byte()?;
                     if let Err(err) = f(LazyValue::from_cur(&mut *c_cur)) {
                         inner_err = Some(QueryError::ParseError(err));
                         return Ok(false);
                     }
-                    // Note: if `f` consumed a container, we still want recursive search
-                    // over non-matching entries; nested containers inside `k` are already
-                    // visited if `rest` is empty only when `k` itself matched, unless container wasn't consumed.
-                    let _ = cb;
                 } else if let Err(err) = lazy_walk_compiled(c_cur, rest, true, f)
                     && !err.is_match_miss()
                 {
                     inner_err = Some(err);
                     return Ok(false);
                 }
-            } else if let Err(err) = lazy_walk_recursive_field(c_cur, target_key, rest, f) {
+                if is_container {
+                    c_cur.restore_cursor(saved);
+                    if let Err(err) = lazy_walk_recursive_field(c_cur, target_key, rest, f) {
+                        inner_err = Some(err);
+                        return Ok(false);
+                    }
+                }
+            } else if is_container
+                && let Err(err) = lazy_walk_recursive_field(c_cur, target_key, rest, f)
+            {
                 inner_err = Some(err);
                 return Ok(false);
             }
@@ -1664,8 +1757,11 @@ where
     if b == b'{' {
         v.object_entries(|_, child| {
             let c_cur = child.into_inner();
+            let saved = c_cur.save_cursor();
+            let (_, cb) = LazyValue::from_cur(&mut *c_cur).peek_byte()?;
+            let is_container = cb == b'{' || cb == b'[';
             if rest.is_empty() {
-                if let Err(err) = f(LazyValue::from_cur(c_cur)) {
+                if let Err(err) = f(LazyValue::from_cur(&mut *c_cur)) {
                     inner_err = Some(QueryError::ParseError(err));
                     return Ok(false);
                 }
@@ -1675,13 +1771,23 @@ where
                 inner_err = Some(err);
                 return Ok(false);
             }
+            if is_container {
+                c_cur.restore_cursor(saved);
+                if let Err(err) = lazy_walk_recursive_all(c_cur, rest, f) {
+                    inner_err = Some(err);
+                    return Ok(false);
+                }
+            }
             Ok(true)
         })?;
     } else if b == b'[' {
         v.array_items(|_, child| {
             let c_cur = child.into_inner();
+            let saved = c_cur.save_cursor();
+            let (_, cb) = LazyValue::from_cur(&mut *c_cur).peek_byte()?;
+            let is_container = cb == b'{' || cb == b'[';
             if rest.is_empty() {
-                if let Err(err) = f(LazyValue::from_cur(c_cur)) {
+                if let Err(err) = f(LazyValue::from_cur(&mut *c_cur)) {
                     inner_err = Some(QueryError::ParseError(err));
                     return Ok(false);
                 }
@@ -1690,6 +1796,13 @@ where
             {
                 inner_err = Some(err);
                 return Ok(false);
+            }
+            if is_container {
+                c_cur.restore_cursor(saved);
+                if let Err(err) = lazy_walk_recursive_all(c_cur, rest, f) {
+                    inner_err = Some(err);
+                    return Ok(false);
+                }
             }
             Ok(true)
         })?;
@@ -1923,5 +2036,66 @@ mod tests {
             .filter_map(|v| v.as_str())
             .collect();
         assert_eq!(rec, ["alice", "bob", "carol"]);
+    }
+
+    #[test]
+    fn jsonpath_escapes_slice_whitespace_step_overflow_and_lazy_recursive() {
+        // Non-ASCII unknown escape returns InvalidPath instead of panicking on UTF-8 boundary.
+        assert!(CompiledJsonPath::parse("$['\\\u{00e9}']").is_err());
+
+        // Unicode escapes + surrogate pair + slice whitespace around ':'.
+        let doc = r#"{"arr":[10,20,30],"\u0061":1,"\uD83D\uDE00":"smile"}"#;
+        let t = parse_tape(doc).unwrap();
+        assert_eq!(t.at_path(r#"$['\u0061']"#).unwrap().as_i64(), Some(1));
+        let hits: Vec<i64> = t
+            .query_path("$.arr[ 0 : 3 : 2 ]")
+            .unwrap()
+            .into_iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        assert_eq!(hits, [10, 30]);
+        assert_eq!(
+            t.at_path(r#"$['\uD83D\uDE00']"#).unwrap().as_str(),
+            Some("smile")
+        );
+
+        // Extreme slice steps do not overflow.
+        let extreme: Vec<i64> = t
+            .query_path("$.arr[0:3:9223372036854775807]")
+            .unwrap()
+            .into_iter()
+            .filter_map(|v| v.as_i64())
+            .collect();
+        assert_eq!(extreme, [10]);
+
+        // LazyValue $..a.b and $..* must recurse into matching subtrees and nested containers.
+        let nested = r#"{"a":{"a":{"b":1},"c":{"a":{"b":2}}},"x":[3,{"y":4}]}"#;
+        let mut lazy1 = LazyOndemand::new(nested).unwrap();
+        let mut ab_hits = Vec::new();
+        lazy1
+            .root()
+            .unwrap()
+            .for_each_at_path("$..a.b", |v| {
+                if let Some(n) = v.as_i64()? {
+                    ab_hits.push(n);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ab_hits, [1, 2]);
+
+        let mut lazy2 = LazyOndemand::new(nested).unwrap();
+        let mut star_nums = Vec::new();
+        lazy2
+            .root()
+            .unwrap()
+            .for_each_at_path("$..*", |v| {
+                if let Some(n) = v.as_i64()? {
+                    star_nums.push(n);
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(star_nums, [1, 2, 3, 4]);
     }
 }

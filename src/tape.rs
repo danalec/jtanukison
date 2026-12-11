@@ -479,7 +479,12 @@ impl<'t, 'a> TapeValue<'t, 'a> {
         let input_bytes = self.tape.input.as_bytes();
         let target = key.as_bytes();
         let target_len = target.len();
-        let expected_hi = (TAG_STR_BORROWED << 28) | (target_len as u64);
+        let expected_hi = if target_len <= LEN28_MASK as usize {
+            (TAG_STR_BORROWED << 28) | (target_len as u64)
+        } else {
+            // Impossible tag+len so keys >= 2^28 bytes cannot alias `TAG_STR_OWNED` etc.
+            u64::MAX
+        };
         let mut cur = self.idx + 1;
         while cur < end {
             // SAFETY: `cur < end <= words.len()`.
@@ -711,6 +716,13 @@ pub fn parse_tape_into<'a>(
     tape: &mut Tape<'a>,
 ) -> Result<(), JsonParseError> {
     let bytes = input.as_bytes();
+    if bytes.len() >= u32::MAX as usize {
+        return Err(error_at_static(
+            &[],
+            0,
+            "Input exceeds maximum supported size (4 GiB - 1)",
+        ));
+    }
     json_scan::scan_tokens_only_into(bytes, &mut scratch.index);
     if scratch.index.end_in_string {
         return Err(error_at_static(bytes, 0, "Unterminated string"));
@@ -1689,6 +1701,13 @@ unsafe fn parse_tape_core<const CLEAN: bool, const HAS_CTRL: bool, const SHORT_D
                     continue;
                 }
                 if sep == b'}' {
+                    if cur_count > LEN28_MASK as u32 {
+                        return Err(error_at_static(
+                            bytes,
+                            sep_pos,
+                            "Object exceeds maximum 2^28 entries",
+                        ));
+                    }
                     tok_ptr = unsafe { tok_ptr.add(1) };
                     unsafe {
                         let end = wp.offset_from(words_base) as u32;
@@ -1792,6 +1811,13 @@ unsafe fn parse_tape_core<const CLEAN: bool, const HAS_CTRL: bool, const SHORT_D
                     continue;
                 }
                 if sep == b']' {
+                    if cur_count > LEN28_MASK as u32 {
+                        return Err(error_at_static(
+                            bytes,
+                            sep_pos,
+                            "Array exceeds maximum 2^28 elements",
+                        ));
+                    }
                     tok_ptr = unsafe { tok_ptr.add(1) };
                     unsafe {
                         let end = wp.offset_from(words_base) as u32;
@@ -1847,6 +1873,13 @@ unsafe fn parse_tape_core<const CLEAN: bool, const HAS_CTRL: bool, const SHORT_D
                     continue 'mode;
                 }
                 if sep == b']' {
+                    if cur_count > LEN28_MASK as u32 {
+                        return Err(error_at_static(
+                            bytes,
+                            sep_pos,
+                            "Array exceeds maximum 2^28 elements",
+                        ));
+                    }
                     tok_ptr = unsafe { tok_ptr.add(1) };
                     unsafe {
                         let end = wp.offset_from(words_base) as u32;
@@ -1863,6 +1896,13 @@ unsafe fn parse_tape_core<const CLEAN: bool, const HAS_CTRL: bool, const SHORT_D
                     continue 'mode;
                 }
                 if sep == b'}' {
+                    if cur_count > LEN28_MASK as u32 {
+                        return Err(error_at_static(
+                            bytes,
+                            sep_pos,
+                            "Object exceeds maximum 2^28 entries",
+                        ));
+                    }
                     tok_ptr = unsafe { tok_ptr.add(1) };
                     unsafe {
                         let end = wp.offset_from(words_base) as u32;
@@ -2038,7 +2078,7 @@ impl FlatArena {
     #[inline]
     fn prepare_for_tokens(&mut self, n_tokens: usize, bytes_len: usize) {
         self.clear();
-        let est_strings = (n_tokens / 2).max(8);
+        let est_strings = (n_tokens / 8).clamp(8, 2048);
         self.string_bytes.reserve(bytes_len / 2);
         self.string_spans.reserve(est_strings);
         let mut slots = 16usize;
@@ -2472,6 +2512,13 @@ pub fn parse_flat_into(
     arena: &mut FlatArena,
 ) -> Result<(), JsonParseError> {
     let bytes = input.as_bytes();
+    if bytes.len() >= u32::MAX as usize {
+        return Err(error_at_static(
+            &[],
+            0,
+            "Input exceeds maximum supported size (4 GiB - 1)",
+        ));
+    }
     json_scan::scan_tokens_only_into(bytes, &mut scratch.index);
     if scratch.index.end_in_string {
         return Err(error_at(bytes, 0, "Unterminated string"));
@@ -3018,5 +3065,21 @@ mod tests {
                 "arena esc_off={esc_off}"
             );
         }
+    }
+
+    #[test]
+    fn tape_pointer_uses_last_wins_on_duplicate_keys() {
+        let doc = r#"{"dup":"first","other":1,"dup":"second"}"#;
+        let t = parse_tape(doc).unwrap();
+        assert_eq!(
+            t.root().get_first("dup").and_then(|v| v.as_str()),
+            Some("first")
+        );
+        assert_eq!(t.root().get("dup").and_then(|v| v.as_str()), Some("second"));
+        assert_eq!(t.at_pointer("/dup").unwrap().as_str(), Some("second"));
+        assert_eq!(
+            t.root().at_pointer("/dup").unwrap().as_str(),
+            Some("second")
+        );
     }
 }

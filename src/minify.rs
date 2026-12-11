@@ -109,7 +109,6 @@ fn unterminated_string_err(bytes: &[u8]) -> JsonParseError {
     }
 }
 
-/// Write bytes of `[at..at+64)` selected by `keep` via trailing-zero bit iteration.
 #[cfg(any(
     all(
         any(target_arch = "x86_64", target_arch = "x86"),
@@ -118,15 +117,111 @@ fn unterminated_string_err(bytes: &[u8]) -> JsonParseError {
     all(target_arch = "aarch64", target_feature = "neon"),
     all(target_arch = "wasm32", target_feature = "simd128")
 ))]
+static SHUFFLE_LUT_8: [[u8; 8]; 256] = {
+    let mut lut = [[0x80u8; 8]; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut out_idx = 0usize;
+        let mut bit = 0usize;
+        while bit < 8 {
+            if (m & (1 << bit)) != 0 {
+                lut[m][out_idx] = bit as u8;
+                out_idx += 1;
+            }
+            bit += 1;
+        }
+        m += 1;
+    }
+    lut
+};
+
+/// Compress bytes of `[src..src+64)` selected by `keep` in 8-byte SIMD shuffle chunks.
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+#[target_feature(enable = "ssse3")]
+#[inline]
+unsafe fn compress_tail_mask(src: *const u8, mut dst: *mut u8, mut keep: u64) -> *mut u8 {
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use core::arch::x86_64::*;
+
+    // SAFETY: caller ensures 64 readable bytes at `src` and >= 64+8 writable bytes at `dst`.
+    unsafe {
+        let mut off = 0usize;
+        while keep != 0 {
+            let m = (keep & 0xFF) as usize;
+            if m == 0xFF {
+                let v = _mm_loadl_epi64(src.add(off) as *const __m128i);
+                _mm_storel_epi64(dst as *mut __m128i, v);
+                dst = dst.add(8);
+            } else if m != 0 {
+                let v = _mm_loadl_epi64(src.add(off) as *const __m128i);
+                let shuf = _mm_loadl_epi64(SHUFFLE_LUT_8.as_ptr().add(m) as *const __m128i);
+                let comp = _mm_shuffle_epi8(v, shuf);
+                _mm_storel_epi64(dst as *mut __m128i, comp);
+                dst = dst.add(m.count_ones() as usize);
+            }
+            keep >>= 8;
+            off += 8;
+        }
+        dst
+    }
+}
+
+/// Compress bytes of `[src..src+64)` selected by `keep` using NEON 8-byte `vtbl`.
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 #[inline(always)]
 unsafe fn compress_tail_mask(src: *const u8, mut dst: *mut u8, mut keep: u64) -> *mut u8 {
-    // SAFETY: caller ensures 64 readable bytes at `src` and 64 writable bytes at `dst`.
+    use core::arch::aarch64::*;
+    // SAFETY: caller ensures 64 readable bytes at `src` and >= 64+8 writable bytes at `dst`.
     unsafe {
+        let mut off = 0usize;
         while keep != 0 {
-            let tz = keep.trailing_zeros() as usize;
-            *dst = *src.add(tz);
-            dst = dst.add(1);
-            keep &= keep.wrapping_sub(1);
+            let m = (keep & 0xFF) as usize;
+            if m == 0xFF {
+                let v = vld1_u8(src.add(off));
+                vst1_u8(dst, v);
+                dst = dst.add(8);
+            } else if m != 0 {
+                let v = vcombine_u8(vld1_u8(src.add(off)), vdup_n_u8(0));
+                let shuf = vld1_u8(SHUFFLE_LUT_8.as_ptr().add(m) as *const u8);
+                let comp = vqtbl1_u8(v, shuf);
+                vst1_u8(dst, comp);
+                dst = dst.add(m.count_ones() as usize);
+            }
+            keep >>= 8;
+            off += 8;
+        }
+        dst
+    }
+}
+
+/// Compress bytes of `[src..src+64)` selected by `keep` using WASM `simd128` 8-byte swizzle.
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+unsafe fn compress_tail_mask(src: *const u8, mut dst: *mut u8, mut keep: u64) -> *mut u8 {
+    use core::arch::wasm32::*;
+    // SAFETY: caller ensures 64 readable bytes at `src` and >= 64+8 writable bytes at `dst`.
+    unsafe {
+        let mut off = 0usize;
+        while keep != 0 {
+            let m = (keep & 0xFF) as usize;
+            if m == 0xFF {
+                let v = v128_load64_zero(src.add(off) as *const u64);
+                v128_store64_lane::<0>(v, dst as *mut u64);
+                dst = dst.add(8);
+            } else if m != 0 {
+                let v = v128_load64_zero(src.add(off) as *const u64);
+                let shuf = v128_load64_zero(SHUFFLE_LUT_8.as_ptr().add(m) as *const u64);
+                let comp = u8x16_swizzle(v, shuf);
+                v128_store64_lane::<0>(comp, dst as *mut u64);
+                dst = dst.add(m.count_ones() as usize);
+            }
+            keep >>= 8;
+            off += 8;
         }
         dst
     }
@@ -145,21 +240,19 @@ unsafe fn finish_minify_tail(
     let mut esc = carry.run && carry.parity;
     let mut in_str = carry.in_string;
     for &b in &bytes[at..] {
+        let boundary = b == b'"' && !esc;
+        esc = b == b'\\' && !esc;
         if in_str {
             // SAFETY: caller reserved `bytes.len() + 128` bytes.
             unsafe {
                 *dst = b;
                 dst = dst.add(1);
             }
-            if esc {
-                esc = false;
-            } else if b == b'\\' {
-                esc = true;
-            } else if b == b'"' {
+            if boundary {
                 in_str = false;
             }
         } else {
-            if b == b'"' {
+            if boundary {
                 in_str = true;
             }
             if !json_scan::is_whitespace(b) {
@@ -183,9 +276,9 @@ unsafe fn finish_minify_tail(
 
 pub(crate) fn minify_scalar_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonParseError> {
     out.clear();
-    out.reserve(bytes.len() + 128);
+    out.reserve(bytes.len());
     let dst_base = out.as_mut_ptr();
-    // SAFETY: `bytes.len() + 128` reserved above.
+    // SAFETY: `bytes.len()` reserved above; tail writes at most 1 byte per input byte.
     unsafe { finish_minify_tail(bytes, 0, Carry::default(), dst_base, dst_base, out) }
 }
 
@@ -196,6 +289,10 @@ pub(crate) unsafe fn minify_avx512_into(
     out: &mut Vec<u8>,
 ) -> Result<(), JsonParseError> {
     use core::arch::x86_64::*;
+
+    if bytes.len() < 64 {
+        return minify_scalar_into(bytes, out);
+    }
 
     const ODD_BITS: u64 = 0xAAAA_AAAA_AAAA_AAAA;
 
@@ -345,6 +442,10 @@ pub(crate) unsafe fn minify_avx2_into(
     #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::*;
 
+    if bytes.len() < 64 {
+        return minify_scalar_into(bytes, out);
+    }
+
     out.clear();
     out.reserve(bytes.len() + 128);
     let dst_base = out.as_mut_ptr();
@@ -377,22 +478,16 @@ pub(crate) unsafe fn minify_avx2_into(
             let q = u64::from(q0) | (u64::from(q1) << 32);
 
             let drop = if q == 0 {
-                if !carry.in_string {
+                if *p0.add(63) == b'\\' {
+                    let b0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, bs_ch)) as u32;
+                    let b1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, bs_ch)) as u32;
+                    let bs = u64::from(b0) | (u64::from(b1) << 32);
+                    let _ = compact_string_masks(0, bs, &mut carry, |_| 0);
+                } else {
                     carry.run = false;
                     carry.parity = false;
-                    ws
-                } else {
-                    if *p0.add(63) == b'\\' {
-                        let b0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, bs_ch)) as u32;
-                        let b1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, bs_ch)) as u32;
-                        let bs = u64::from(b0) | (u64::from(b1) << 32);
-                        let _ = compact_string_masks(0, bs, &mut carry, |_| 0);
-                    } else {
-                        carry.run = false;
-                        carry.parity = false;
-                    }
-                    0
                 }
+                if !carry.in_string { ws } else { 0 }
             } else {
                 let b0 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, bs_ch)) as u32;
                 let b1 = _mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, bs_ch)) as u32;
@@ -426,6 +521,37 @@ pub(crate) unsafe fn minify_sse42_into(
     bytes: &[u8],
     out: &mut Vec<u8>,
 ) -> Result<(), JsonParseError> {
+    if bytes.len() < 64 {
+        return minify_scalar_into(bytes, out);
+    }
+    if detect::pclmulqdq() {
+        // SAFETY: `pclmulqdq` verified by runtime probe.
+        unsafe { minify_sse42_clmul(bytes, out) }
+    } else {
+        // SAFETY: SSSE3 + SSE4.1 + SSE4.2 established by caller.
+        unsafe { minify_sse42_impl::<false>(bytes, out) }
+    }
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+#[target_feature(enable = "ssse3,sse4.1,sse4.2,pclmulqdq")]
+unsafe fn minify_sse42_clmul(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonParseError> {
+    // SAFETY: `pclmulqdq` + SSE4.2 enabled by wrapper contract.
+    unsafe { minify_sse42_impl::<true>(bytes, out) }
+}
+
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "x86"),
+    target_feature = "sse2"
+))]
+#[inline(always)]
+unsafe fn minify_sse42_impl<const USE_CLMUL: bool>(
+    bytes: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), JsonParseError> {
     #[cfg(target_arch = "x86")]
     use core::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
@@ -436,7 +562,6 @@ pub(crate) unsafe fn minify_sse42_into(
     let dst_base = out.as_mut_ptr();
     let mut dst = dst_base;
     let mut carry = Carry::default();
-    let use_clmul = detect::pclmulqdq();
     let mut at = 0usize;
 
     // SAFETY: SSE4.2 enabled by contract; bounds checked per loop.
@@ -475,7 +600,7 @@ pub(crate) unsafe fn minify_sse42_into(
             let bs = b0 | (b1 << 16) | (b2 << 32) | (b3 << 48);
 
             let (_toggle, in_string, _) = compact_string_masks(q, bs, &mut carry, |x| {
-                if use_clmul {
+                if USE_CLMUL {
                     json_scan::avx2::prefix_xor_clmul(x)
                 } else {
                     prefix_xor(x)
@@ -498,6 +623,9 @@ pub(crate) unsafe fn minify_sse42_into(
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) fn minify_neon_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonParseError> {
     use core::arch::aarch64::*;
+    if bytes.len() < 64 {
+        return minify_scalar_into(bytes, out);
+    }
     const WS_SHUFTI: [u8; 16] = [
         b' ', 100, 100, 100, 17, 100, 113, 2, 100, b'\t', b'\n', 112, 100, b'\r', 100, 100,
     ];
@@ -554,6 +682,9 @@ pub(crate) fn minify_neon_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), Js
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) fn minify_wasm_into(bytes: &[u8], out: &mut Vec<u8>) -> Result<(), JsonParseError> {
     use core::arch::wasm32::*;
+    if bytes.len() < 64 {
+        return minify_scalar_into(bytes, out);
+    }
     const WS_TABLE: v128 = u8x16(
         b' ', 100, 100, 100, 17, 100, 113, 2, 100, b'\t', b'\n', 112, 100, b'\r', 100, 100,
     );
@@ -704,6 +835,16 @@ mod tests {
         minify_bytes_into(&boundary_esc, &mut out_disp).unwrap();
         assert_eq!(out_disp, out_sc);
         assert!(out_disp.windows(6).any(|w| w == b":[1,2]"));
+
+        // Trailing backslash at byte 63 outside string followed by `""` at tail.
+        let mut outside_bs = alloc::vec![b' '; 63];
+        outside_bs.extend_from_slice(br#"\"""#);
+        out_sc.clear();
+        out_disp.clear();
+        let r_sc = minify_scalar_into(&outside_bs, &mut out_sc);
+        let r_disp = minify_bytes_into(&outside_bs, &mut out_disp);
+        assert_eq!(r_disp.is_ok(), r_sc.is_ok());
+        assert_eq!(out_disp, out_sc);
 
         // Unterminated string returns Err.
         assert!(minify("{\"a\": \"unterminated").is_err());

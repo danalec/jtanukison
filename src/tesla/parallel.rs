@@ -10,7 +10,11 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Write};
+#[cfg(not(unix))]
+use std::io::{Seek, SeekFrom};
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,6 +85,7 @@ fn trim_ndjson_line(mut line: &[u8]) -> &[u8] {
 #[inline]
 fn process_ndjson_chunk<T, F>(
     chunk: &[u8],
+    trusted_utf8: bool,
     prefilter: Option<&NibblePrefilter>,
     scratch: &mut ParserScratch,
     per_doc: &F,
@@ -101,7 +106,13 @@ fn process_ndjson_chunk<T, F>(
         {
             continue;
         }
-        if let Ok(s) = core::str::from_utf8(line)
+        let text = if trusted_utf8 {
+            // SAFETY: caller guarantees `chunk` came from `&str` and splits/trims are ASCII.
+            Some(unsafe { core::str::from_utf8_unchecked(line) })
+        } else {
+            core::str::from_utf8(line).ok()
+        };
+        if let Some(s) = text
             && let Some(val) = per_doc(s, scratch)
         {
             out.push(val);
@@ -174,7 +185,7 @@ where
     F: Fn(&str, &mut ParserScratch) -> Option<T> + Sync,
 {
     run_ndjson_units(input, threads, |unit_bytes, scratch, out| {
-        process_ndjson_chunk(unit_bytes, prefilter, scratch, &per_doc, out);
+        process_ndjson_chunk(unit_bytes, true, prefilter, scratch, &per_doc, out);
     })
 }
 
@@ -228,50 +239,49 @@ where
     F: Fn(&str, &mut ParserScratch) -> Option<T> + Sync,
 {
     let mut file = File::open(path)?;
-    let chunk_cap = DEFAULT_PACK_SIZE as usize;
-    let mut buf = Vec::with_capacity(chunk_cap);
-    let mut carry = Vec::new();
+    let max_cap = DEFAULT_PACK_SIZE as usize;
+    let chunk_cap = file.metadata().map_or(max_cap, |m| {
+        usize::try_from(m.len())
+            .unwrap_or(max_cap)
+            .saturating_add(1)
+            .clamp(4096, max_cap)
+    });
+    let mut buf = alloc::vec![0u8; chunk_cap];
+    let mut valid_len = 0usize;
     let mut results = Vec::new();
 
     loop {
-        buf.clear();
-        if !carry.is_empty() {
-            buf.extend_from_slice(&carry);
-            carry.clear();
+        if valid_len == buf.len() {
+            let new_cap = buf.len().saturating_mul(2).max(valid_len + 65536);
+            buf.resize(new_cap, 0);
         }
-        let prev_len = buf.len();
-        buf.resize(chunk_cap.max(prev_len + 65536), 0);
-        let mut total_read = prev_len;
+        let scan_from = valid_len;
         let mut eof = false;
-        while total_read < buf.len() {
-            match file.read(&mut buf[total_read..]) {
+        while valid_len < buf.len() {
+            match file.read(&mut buf[valid_len..]) {
                 Ok(0) => {
                     eof = true;
                     break;
                 }
-                Ok(n) => total_read += n,
+                Ok(n) => valid_len += n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             }
         }
-        buf.truncate(total_read);
-        if buf.is_empty() {
+        if valid_len == 0 {
             break;
         }
 
         let process_end = if eof {
-            buf.len()
-        } else if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
-            last_nl + 1
+            valid_len
+        } else if let Some(rel_nl) = buf[scan_from..valid_len].iter().rposition(|&b| b == b'\n') {
+            scan_from + rel_nl + 1
+        } else if let Some(prev_nl) = buf[..scan_from].iter().rposition(|&b| b == b'\n') {
+            prev_nl + 1
         } else {
-            // Single line > 16 MiB: keep reading until newline/EOF.
-            carry.extend_from_slice(&buf);
+            // Single line exceeds current buffer capacity: grow geometrically next iteration.
             continue;
         };
-
-        if process_end < buf.len() {
-            carry.extend_from_slice(&buf[process_end..]);
-        }
 
         let text = core::str::from_utf8(&buf[..process_end])
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in NDJSON"))?;
@@ -281,6 +291,11 @@ where
         if eof {
             break;
         }
+        let rem = valid_len - process_end;
+        if rem > 0 {
+            buf.copy_within(process_end..valid_len, 0);
+        }
+        valid_len = rem;
     }
 
     Ok(results)
@@ -293,15 +308,37 @@ const BUILD_BATCH_DOCS: usize = 4096;
 const BUILD_BATCH_BYTES: usize = 32 * 1024 * 1024;
 
 #[inline]
+fn scan_ascii_and_backslash(bytes: &[u8]) -> (bool, bool) {
+    const HI_BITS: u64 = 0x8080_8080_8080_8080;
+    const BS_MASK: u64 = 0x5C5C_5C5C_5C5C_5C5C;
+    const LO_ONES: u64 = 0x0101_0101_0101_0101;
+    let mut non_ascii = 0u64;
+    let mut has_bs = 0u64;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &c in chunks {
+        let w = u64::from_ne_bytes(c);
+        non_ascii |= w & HI_BITS;
+        let x = w ^ BS_MASK;
+        has_bs |= x.wrapping_sub(LO_ONES) & !x & HI_BITS;
+    }
+    for &b in rem {
+        non_ascii |= u64::from(b & 0x80);
+        has_bs |= u64::from(b == b'\\');
+    }
+    (non_ascii == 0, has_bs == 0)
+}
+
+#[inline]
 fn prepare_doc_meta(bytes: &[u8], base_flags: u8, is_single_doc: bool) -> (u8, [u64; 8]) {
     let mut flags = base_flags;
     if is_single_doc && bytes.is_empty() {
         flags |= DocLoc::FLAG_EMPTY;
     }
-    if is_pure_ascii_simd(bytes) {
+    let (pure_ascii, no_escapes) = scan_ascii_and_backslash(bytes);
+    if pure_ascii {
         flags |= DocLoc::FLAG_PURE_ASCII;
     }
-    if !bytes.contains(&b'\\') {
+    if no_escapes {
         flags |= DocLoc::FLAG_NO_ESCAPES;
     }
     if is_single_doc
@@ -500,8 +537,12 @@ impl PackBuilder {
         Ok(())
     }
 
-    fn flush_clustered_owned_batch(&mut self, owned_blocks: &[Vec<u8>]) -> io::Result<()> {
-        let refs: Vec<&[u8]> = owned_blocks.iter().map(Vec::as_slice).collect();
+    fn flush_clustered_flat_batch(
+        &mut self,
+        buf: &[u8],
+        ranges: &[(usize, usize)],
+    ) -> io::Result<()> {
+        let refs: Vec<&[u8]> = ranges.iter().map(|&(s, e)| &buf[s..e]).collect();
         self.flush_signed_batch(&refs, DocLoc::FLAG_NDJSON_BLOCK, false)
     }
 
@@ -536,43 +577,45 @@ impl PackBuilder {
             groups.entry(key).or_default().push(line);
         }
 
-        let mut owned_batch: Vec<Vec<u8>> = Vec::with_capacity(BUILD_BATCH_BLOCKS);
-        let mut batch_bytes = 0usize;
-        let mut block = Vec::with_capacity(target + 4096);
+        let mut batch_buf: Vec<u8> = Vec::with_capacity(
+            BUILD_BATCH_BLOCKS
+                .saturating_mul(target)
+                .min(BUILD_BATCH_BYTES)
+                .max(target + 4096),
+        );
+        let mut batch_ranges: Vec<(usize, usize)> = Vec::with_capacity(BUILD_BATCH_BLOCKS);
 
         for (_, lines) in groups {
-            block.clear();
+            let mut block_start = batch_buf.len();
             for line in lines {
-                if !block.is_empty() && block.len() + line.len() + 1 > target {
-                    batch_bytes += block.len();
-                    owned_batch.push(core::mem::replace(
-                        &mut block,
-                        Vec::with_capacity(target + 4096),
-                    ));
-                    if owned_batch.len() >= BUILD_BATCH_BLOCKS || batch_bytes >= BUILD_BATCH_BYTES {
-                        self.flush_clustered_owned_batch(&owned_batch)?;
-                        owned_batch.clear();
-                        batch_bytes = 0;
+                if batch_buf.len() > block_start
+                    && (batch_buf.len() - block_start) + line.len() + 1 > target
+                {
+                    batch_ranges.push((block_start, batch_buf.len()));
+                    if batch_ranges.len() >= BUILD_BATCH_BLOCKS
+                        || batch_buf.len() >= BUILD_BATCH_BYTES
+                    {
+                        self.flush_clustered_flat_batch(&batch_buf, &batch_ranges)?;
+                        batch_buf.clear();
+                        batch_ranges.clear();
                     }
+                    block_start = batch_buf.len();
                 }
-                block.extend_from_slice(line);
-                block.push(b'\n');
+                batch_buf.extend_from_slice(line);
+                batch_buf.push(b'\n');
             }
-            if !block.is_empty() {
-                batch_bytes += block.len();
-                owned_batch.push(core::mem::replace(
-                    &mut block,
-                    Vec::with_capacity(target + 4096),
-                ));
-                if owned_batch.len() >= BUILD_BATCH_BLOCKS || batch_bytes >= BUILD_BATCH_BYTES {
-                    self.flush_clustered_owned_batch(&owned_batch)?;
-                    owned_batch.clear();
-                    batch_bytes = 0;
+            if batch_buf.len() > block_start {
+                batch_ranges.push((block_start, batch_buf.len()));
+                if batch_ranges.len() >= BUILD_BATCH_BLOCKS || batch_buf.len() >= BUILD_BATCH_BYTES
+                {
+                    self.flush_clustered_flat_batch(&batch_buf, &batch_ranges)?;
+                    batch_buf.clear();
+                    batch_ranges.clear();
                 }
             }
         }
-        if !owned_batch.is_empty() {
-            self.flush_clustered_owned_batch(&owned_batch)?;
+        if !batch_ranges.is_empty() {
+            self.flush_clustered_flat_batch(&batch_buf, &batch_ranges)?;
         }
         Ok(())
     }
@@ -708,16 +751,32 @@ where
     )
 }
 
-/// Decode slice bytes as `&str`, bypassing UTF-8 validation when `loc` carries
-/// [`DocLoc::FLAG_PURE_ASCII`] (sound by Appendix B `lem:ascii-exact`).
+/// Decode slice bytes as `&str`, bypassing UTF-8 validation only when `loc`
+/// carries [`DocLoc::FLAG_PURE_ASCII`] and SIMD byte check confirms every byte `< 0x80`.
 #[inline]
 fn decode_doc_str<'a>(slice: &'a [u8], loc: &DocLoc) -> Option<&'a str> {
-    if loc.is_pure_ascii() {
-        // SAFETY: `DocLoc::FLAG_PURE_ASCII` was certified at pack build time via
-        // `is_pure_ascii_simd` (every byte `< 0x80`, hence valid UTF-8).
+    if loc.is_pure_ascii() && is_pure_ascii_simd(slice) {
+        // SAFETY: `is_pure_ascii_simd(slice)` just verified every byte is `< 0x80`, hence valid UTF-8.
         Some(unsafe { core::str::from_utf8_unchecked(slice) })
     } else {
         core::str::from_utf8(slice).ok()
+    }
+}
+
+fn validate_pack_filename(name: &str) -> io::Result<()> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pack filename",
+        ));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid pack filename",
+        )),
     }
 }
 
@@ -733,7 +792,13 @@ where
     T: Send,
     F: Fn(&[u8], &DocLoc, &mut ParserScratch, &mut Vec<T>) + Sync,
 {
-    let total_pack_bytes: u64 = manifest.packs.iter().map(|p| p.content_len).sum();
+    for p in &manifest.packs {
+        validate_pack_filename(&p.filename)?;
+    }
+    let total_pack_bytes: u64 = manifest
+        .packs
+        .iter()
+        .fold(0u64, |acc, p| acc.saturating_add(p.content_len));
     let total_docs = manifest.docs.len();
 
     let active: Vec<u32> = manifest
@@ -761,7 +826,10 @@ where
     }
 
     let plan = PackPlan::build(manifest, &kept);
-    let bytes_read: u64 = plan.units.iter().map(|u| u.len).sum();
+    let bytes_read: u64 = plan
+        .units
+        .iter()
+        .fold(0u64, |acc, u| acc.saturating_add(u.len));
     let units_issued = plan.units.len();
     let stats = PackQueryStats {
         total_docs,
@@ -777,6 +845,20 @@ where
     let next_unit = AtomicUsize::new(0);
     let buckets: Mutex<Vec<UnitBucket<T>>> = Mutex::new(Vec::with_capacity(units_issued));
 
+    #[cfg(unix)]
+    let pack_files: Vec<Option<File>> = {
+        let mut files: Vec<Option<File>> = (0..manifest.packs.len()).map(|_| None).collect();
+        for u in &plan.units {
+            let p_idx = u.pack as usize;
+            if let Some(slot) = files.get_mut(p_idx)
+                && slot.is_none()
+            {
+                *slot = Some(File::open(store_dir.join(&manifest.packs[p_idx].filename))?);
+            }
+        }
+        files
+    };
+    #[cfg(not(unix))]
     let pack_paths: Vec<std::path::PathBuf> = manifest
         .packs
         .iter()
@@ -785,13 +867,18 @@ where
 
     std::thread::scope(|s| -> io::Result<()> {
         let mut handles = Vec::with_capacity(n_workers);
+        #[cfg(unix)]
+        let pack_files_ref = &pack_files;
+        #[cfg(not(unix))]
+        let pack_paths_ref = &pack_paths;
         for _ in 0..n_workers {
             handles.push(s.spawn(|| -> io::Result<()> {
                 let mut read_buf =
                     Vec::with_capacity(UNIT_BYTES as usize + MAX_EXTENT_GAP as usize);
                 let mut scratch = ParserScratch::with_capacity(4096);
+                #[cfg(not(unix))]
                 let mut open_files: Vec<Option<File>> =
-                    (0..pack_paths.len()).map(|_| None).collect();
+                    (0..pack_paths_ref.len()).map(|_| None).collect();
                 let mut local: Vec<UnitBucket<T>> = Vec::new();
 
                 loop {
@@ -801,21 +888,79 @@ where
                     }
                     let u = plan.units[ui];
                     let p_idx = u.pack as usize;
-                    if open_files[p_idx].is_none() {
-                        open_files[p_idx] = Some(File::open(&pack_paths[p_idx])?);
+                    let pack = manifest.packs.get(p_idx).ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid pack index in plan")
+                    })?;
+                    if u.start
+                        .checked_add(u.len)
+                        .is_none_or(|end| end > pack.content_len)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "pack unit exceeds declared content_len",
+                        ));
                     }
-                    let file = open_files[p_idx].as_mut().expect("opened above");
-                    let len = u.len as usize;
+                    let seek_off =
+                        (PackHeader::SIZE as u64)
+                            .checked_add(u.start)
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "pack unit offset overflow",
+                                )
+                            })?;
+                    let len = usize::try_from(u.len).map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "pack unit exceeds address space",
+                        )
+                    })?;
                     read_buf.resize(len, 0);
-                    file.seek(SeekFrom::Start(PackHeader::SIZE as u64 + u.start))?;
-                    file.read_exact(&mut read_buf[..len])?;
+                    #[cfg(unix)]
+                    {
+                        let file = pack_files_ref[p_idx].as_ref().expect("opened above");
+                        file.read_exact_at(&mut read_buf[..len], seek_off)?;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        if open_files[p_idx].is_none() {
+                            open_files[p_idx] = Some(File::open(&pack_paths_ref[p_idx])?);
+                        }
+                        let file = open_files[p_idx].as_mut().expect("opened above");
+                        file.seek(SeekFrom::Start(seek_off))?;
+                        file.read_exact(&mut read_buf[..len])?;
+                    }
 
                     let mut unit_out = Vec::new();
                     for &di in &plan.files[u.first as usize..u.last as usize] {
                         let loc = &manifest.docs[di as usize];
-                        let rel_start = (loc.offset - u.start) as usize;
-                        let rel_end = rel_start + loc.length as usize;
-                        let slice = &read_buf[rel_start..rel_end];
+                        let rel_start_u64 = loc.offset.checked_sub(u.start).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "doc offset precedes unit start",
+                            )
+                        })?;
+                        let rel_start = usize::try_from(rel_start_u64).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "doc offset exceeds address space",
+                            )
+                        })?;
+                        let doc_len = usize::try_from(loc.length).map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "doc length exceeds address space",
+                            )
+                        })?;
+                        let rel_end = rel_start.checked_add(doc_len).ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "doc extent overflow")
+                        })?;
+                        let slice = read_buf.get(rel_start..rel_end).ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "doc extent out of unit bounds",
+                            )
+                        })?;
                         process_doc(slice, loc, &mut scratch, &mut unit_out);
                     }
                     if !unit_out.is_empty() {
@@ -941,19 +1086,19 @@ where
         threads,
         query_sigs,
         |slice, loc, scratch, unit_out| {
-            let Some(block_str) = decode_doc_str(slice, loc) else {
-                return;
-            };
-            let block_bytes = block_str.as_bytes();
             if let Some(m) = mask {
-                m.for_each_matching_line(block_bytes, |line, hit_off| {
-                    // SAFETY: `block_str` is valid UTF-8 and lines split on ASCII boundaries.
-                    let text = unsafe { core::str::from_utf8_unchecked(line) };
-                    if let Some(v) = per_line(text, hit_off, loc, scratch) {
+                m.for_each_matching_line(slice, |line, hit_off| {
+                    if let Some(text) = decode_doc_str(line, loc)
+                        && let Some(v) = per_line(text, hit_off, loc, scratch)
+                    {
                         unit_out.push(v);
                     }
                 });
             } else {
+                let Some(block_str) = decode_doc_str(slice, loc) else {
+                    return;
+                };
+                let block_bytes = block_str.as_bytes();
                 let mut pos = 0usize;
                 while pos < block_bytes.len() {
                     let line_len =

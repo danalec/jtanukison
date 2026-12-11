@@ -108,6 +108,13 @@ pub fn parse_with_scratch(
     scratch: &mut ParserScratch,
 ) -> Result<Arena, JsonParseError> {
     let bytes = input.as_bytes();
+    if bytes.len() >= u32::MAX as usize {
+        return Err(error_at_static(
+            &[],
+            0,
+            "Input exceeds maximum supported size (4 GiB - 1)",
+        ));
+    }
     json_scan::scan_compact_light_into(bytes, &mut scratch.index);
     if scratch.index.end_in_string {
         return Err(error_at(bytes, 0, "Unterminated string"));
@@ -117,7 +124,8 @@ pub fn parse_with_scratch(
         return Err(error_at(bytes, bytes.len(), "Unexpected end of input"));
     }
     let n_est = tokens.len() / 2;
-    let mut arena = Arena::with_capacity(n_est, tokens.len() / 8, tokens.len() / 8);
+    let est_strings = (tokens.len() / 8).clamp(8, 2048);
+    let mut arena = Arena::with_capacity(n_est, est_strings, tokens.len() / 8);
     arena.set_source_hint(bytes.len());
     {
         let mut parser = Parser {
@@ -308,7 +316,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 .record(content_start, content.len(), id, field_idx);
             return Ok(id);
         }
-        let decoded = decode_string(&self.bytes[content_start..close], content_start, self.bytes)?;
+        let decoded = decode_string_trusted_utf8(
+            &self.bytes[content_start..close],
+            content_start,
+            self.bytes,
+        )?;
         Ok(self.arena.intern(decoded))
     }
 
@@ -333,7 +345,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let s = unsafe { str::from_utf8_unchecked(content) };
             return Ok(self.arena.intern_str(s));
         }
-        let decoded = decode_string(content, content_start, self.bytes)?;
+        let decoded = decode_string_trusted_utf8(content, content_start, self.bytes)?;
         Ok(self.arena.intern(decoded))
     }
 
@@ -449,6 +461,41 @@ pub(crate) fn find_ctrl_in_slice(slice: &[u8]) -> Option<usize> {
 /// When `validate_utf8` is false, caller guarantees clean non-escaped chunks of
 /// `content` are already valid UTF-8 (e.g., when sliced from `&str` delimited by
 /// ASCII quotes/backslashes).
+const HEX_NIBBLE: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut b = b'0';
+    while b <= b'9' {
+        t[b as usize] = b - b'0';
+        b += 1;
+    }
+    let mut b = b'a';
+    while b <= b'f' {
+        t[b as usize] = b - b'a' + 10;
+        b += 1;
+    }
+    let mut b = b'A';
+    while b <= b'F' {
+        t[b as usize] = b - b'A' + 10;
+        b += 1;
+    }
+    t
+};
+
+#[inline(always)]
+pub(crate) fn parse_hex4(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let d0 = HEX_NIBBLE[bytes[0] as usize];
+    let d1 = HEX_NIBBLE[bytes[1] as usize];
+    let d2 = HEX_NIBBLE[bytes[2] as usize];
+    let d3 = HEX_NIBBLE[bytes[3] as usize];
+    if (d0 | d1 | d2 | d3) & 0x80 != 0 {
+        return None;
+    }
+    Some((u32::from(d0) << 12) | (u32::from(d1) << 8) | (u32::from(d2) << 4) | u32::from(d3))
+}
+
 #[inline]
 pub(crate) fn unescape_into_bytes(
     content: &[u8],
@@ -493,13 +540,7 @@ pub(crate) fn unescape_into_bytes(
                         "Incomplete unicode escape",
                     ));
                 }
-                let hex = match str::from_utf8(&content[after_escape..after_escape + 4]) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        return Err(error_at(full, content_start + i, "Invalid unicode escape"));
-                    }
-                };
-                let cp = u32::from_str_radix(hex, 16).map_err(|_| {
+                let cp = parse_hex4(&content[after_escape..after_escape + 4]).ok_or_else(|| {
                     error_at(full, content_start + after_escape, "Invalid hex digit")
                 })?;
                 let mut utf8_buf = [0u8; 4];
@@ -517,20 +558,9 @@ pub(crate) fn unescape_into_bytes(
                     {
                         return Err(error_at(full, content_start + i, "Expected low surrogate"));
                     }
-                    let lo_hex = match str::from_utf8(&content[after_escape + 6..after_escape + 10])
-                    {
-                        Ok(s) => s,
-                        Err(_) => {
-                            return Err(error_at(
-                                full,
-                                content_start + i,
-                                "Invalid unicode escape",
-                            ));
-                        }
-                    };
-                    let lo = u32::from_str_radix(lo_hex, 16).map_err(|_| {
-                        error_at(full, content_start + after_escape + 6, "Invalid hex digit")
-                    })?;
+                    let lo = parse_hex4(&content[after_escape + 6..after_escape + 10]).ok_or_else(
+                        || error_at(full, content_start + after_escape + 6, "Invalid hex digit"),
+                    )?;
                     if !(0xDC00..=0xDFFF).contains(&lo) {
                         return Err(error_at(full, content_start + i, "Invalid low surrogate"));
                     }
@@ -602,13 +632,13 @@ pub(crate) fn unescape_into_bytes(
     Ok(())
 }
 
-/// Decode the bytes between two quote positions into a `String`.
+/// Decode the bytes between two quote positions into a `String`, validating UTF-8.
 pub(super) fn decode_string(
     content: &[u8],
     content_start: usize,
     full: &[u8],
 ) -> Result<String, JsonParseError> {
-    let first_interesting = content.iter().position(|&b| b == b'\\' || b < 0x20);
+    let first_interesting = find_backslash_or_ctrl_swar(content);
     let Some(escapes_from) = first_interesting else {
         let s = str::from_utf8(content)
             .map_err(|_| error_at(full, content_start, "Invalid UTF-8 in string"))?;
@@ -619,6 +649,25 @@ pub(super) fn decode_string(
     unescape_into_bytes(content, content_start, full, escapes_from, true, &mut out)?;
     // SAFETY: `unescape_into_bytes(..., validate_utf8 = true, ...)` validates every non-escape
     // chunk via `str::from_utf8` and pushes only valid UTF-8 sequences.
+    Ok(unsafe { String::from_utf8_unchecked(out) })
+}
+
+/// Decode string bytes already sliced from a validated `&str` (skips redundant UTF-8 check).
+pub(super) fn decode_string_trusted_utf8(
+    content: &[u8],
+    content_start: usize,
+    full: &[u8],
+) -> Result<String, JsonParseError> {
+    let first_interesting = find_backslash_or_ctrl_swar(content);
+    let Some(escapes_from) = first_interesting else {
+        // SAFETY: `full` is valid UTF-8 and delimiters are ASCII `"` bytes.
+        let s = unsafe { str::from_utf8_unchecked(content) };
+        return Ok(String::from(s));
+    };
+
+    let mut out = alloc::vec::Vec::with_capacity(content.len());
+    unescape_into_bytes(content, content_start, full, escapes_from, false, &mut out)?;
+    // SAFETY: clean slices come from valid UTF-8 and escapes push valid UTF-8.
     Ok(unsafe { String::from_utf8_unchecked(out) })
 }
 
@@ -749,5 +798,11 @@ mod tests {
     fn escaped_key_is_interned_without_leak() {
         let arena = parse(r#"{"a\"b":1}"#).unwrap();
         assert_eq!(arena.strings(), &[r#"a"b"#.to_string()]);
+    }
+
+    #[test]
+    fn unicode_escape_rejects_plus_sign() {
+        assert!(parse(r#""\u+041""#).is_err());
+        assert!(parse(r#""\uD83D\u+C00""#).is_err());
     }
 }

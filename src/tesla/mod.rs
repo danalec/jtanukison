@@ -446,4 +446,72 @@ mod tests {
         assert!(stats_pruned.pruned_docs > 0);
         assert!(stats_pruned.bytes_read < stats_pruned.total_pack_bytes / 2);
     }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn parallel_pack_rejects_path_traversal_and_forged_ascii_flag() {
+        let dir = std::env::temp_dir().join(format!("jtanukison_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let bad_manifest = Manifest {
+            packs: alloc::vec![PackRecord {
+                pack_id: 0,
+                filename: String::from("../escape.tvj"),
+                doc_count: 1,
+                content_len: 16,
+                content_crc32: 0,
+            }],
+            docs: alloc::vec![DocLoc {
+                doc_id: 0,
+                pack_id: 0,
+                offset: 0,
+                length: 9,
+                flags: DocLoc::FLAG_PURE_ASCII,
+                ngram: build_sig512(br#"{"id":1}"#).into_words(),
+            }],
+        };
+        let err =
+            parallel_pack_query_manifest(&dir, &bad_manifest, 1, None, None, |_, _, _| Some(()))
+                .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        // Forged FLAG_PURE_ASCII on non-UTF8 bytes must not yield invalid &str.
+        let pack_file = dir.join("pack_0000.tvj");
+        let mut pack_bytes = Vec::new();
+        let hdr = PackHeader {
+            pack_id: 0,
+            doc_count: 1,
+            content_len: 4,
+            content_crc32: 0,
+        };
+        hdr.extend(&mut pack_bytes);
+        pack_bytes.extend_from_slice(&[0xFF, 0xFE, b'a', b'b']);
+        std::fs::write(&pack_file, &pack_bytes).unwrap();
+
+        let forged_manifest = Manifest {
+            packs: alloc::vec![PackRecord {
+                pack_id: 0,
+                filename: String::from("pack_0000.tvj"),
+                doc_count: 1,
+                content_len: 4,
+                content_crc32: 0,
+            }],
+            docs: alloc::vec![DocLoc {
+                doc_id: 0,
+                pack_id: 0,
+                offset: 0,
+                length: 4,
+                flags: DocLoc::FLAG_PURE_ASCII,
+                ngram: [u64::MAX; 8],
+            }],
+        };
+        let (hits, _) =
+            parallel_pack_query_manifest(&dir, &forged_manifest, 1, None, None, |s, _, _| {
+                Some(String::from(s))
+            })
+            .unwrap();
+        assert!(hits.is_empty(), "invalid UTF-8 must be rejected");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

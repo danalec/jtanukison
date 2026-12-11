@@ -175,23 +175,17 @@ unsafe fn string_masks_avx2(
     super::compact_string_masks(quote, backslash, carry, |v| unsafe { prefix_xor_clmul(v) })
 }
 
-/// Write set bit positions `(idx + bit)` into `out` using an 8-way unrolled
-/// `trailing_zeros` + `blsr` loop and AVX2 vector stores.
-#[target_feature(enable = "avx2")]
-#[inline]
-unsafe fn write_indices_avx2(out: &mut alloc::vec::Vec<u32>, idx: u32, mut bits: u64) {
+#[inline(always)]
+unsafe fn write_indices_avx2_ptr(tail: &mut *mut u32, idx: u32, mut bits: u64) {
     if bits == 0 {
         return;
     }
     let cnt = bits.count_ones() as usize;
-    out.reserve(64);
-    let mut l = out.len();
-    let final_len = l + cnt;
-    // SAFETY: `out.reserve(64)` guarantees room for 64 `u32` elements past `l`
-    // (each iteration writes 8 `u32` elements, at most 64 total).
+    // SAFETY: caller guarantees >= 64 writable `u32` slots starting at `*tail`.
     unsafe {
         let base_v = _mm256_set1_epi32(idx as i32);
-        let ptr = out.as_mut_ptr();
+        let mut ptr = *tail;
+        let next_tail = ptr.add(cnt);
         while bits != 0 {
             let v0 = bits.trailing_zeros() as i32;
             bits &= bits.wrapping_sub(1);
@@ -212,10 +206,10 @@ unsafe fn write_indices_avx2(out: &mut alloc::vec::Vec<u32>, idx: u32, mut bits:
 
             let v = _mm256_set_epi32(v7, v6, v5, v4, v3, v2, v1, v0);
             let v = _mm256_add_epi32(base_v, v);
-            _mm256_storeu_si256(ptr.add(l) as *mut __m256i, v);
-            l += 8;
+            _mm256_storeu_si256(ptr as *mut __m256i, v);
+            ptr = ptr.add(8);
         }
-        out.set_len(final_len);
+        *tail = next_tail;
     }
 }
 
@@ -254,8 +248,17 @@ pub unsafe fn scan_avx2(bytes: &[u8]) -> super::StructuralIndex {
 /// Caller must ensure `super::has_avx2_pclmulqdq()` is true and `bytes.len() <= u32::MAX as usize`.
 #[target_feature(enable = "avx2,pclmulqdq")]
 pub unsafe fn scan_compact_avx2_into(bytes: &[u8], out: &mut CompactIndex) {
-    // SAFETY: target features and bounds established by caller.
-    unsafe { scan_compact_avx2_mode::<true>(bytes, out) };
+    if bytes.len() < 64 {
+        super::scan_compact_scalar_into(bytes, out);
+        return;
+    }
+    if crate::detect::bmi2_popcnt() {
+        // SAFETY: AVX2 + PCLMULQDQ + BMI1 + POPCNT verified by runtime probes.
+        unsafe { scan_compact_avx2_bmi::<true>(bytes, out) };
+    } else {
+        // SAFETY: AVX2 + PCLMULQDQ established by caller.
+        unsafe { scan_compact_avx2_impl::<true>(bytes, out) };
+    }
 }
 
 /// Profile-specialized AVX2 Stage-1 scan omitting `open_braces` and `close_braces`.
@@ -265,20 +268,35 @@ pub unsafe fn scan_compact_avx2_into(bytes: &[u8], out: &mut CompactIndex) {
 /// Caller must ensure `super::has_avx2_pclmulqdq()` is true and `bytes.len() <= u32::MAX as usize`.
 #[target_feature(enable = "avx2,pclmulqdq")]
 pub unsafe fn scan_compact_light_avx2_into(bytes: &[u8], out: &mut CompactIndex) {
-    // SAFETY: target features and bounds established by caller.
-    unsafe { scan_compact_avx2_mode::<false>(bytes, out) };
+    if bytes.len() < 64 {
+        super::scan_compact_light_scalar_into(bytes, out);
+        return;
+    }
+    if crate::detect::bmi2_popcnt() {
+        // SAFETY: AVX2 + PCLMULQDQ + BMI1 + POPCNT verified by runtime probes.
+        unsafe { scan_compact_avx2_bmi::<false>(bytes, out) };
+    } else {
+        // SAFETY: AVX2 + PCLMULQDQ established by caller.
+        unsafe { scan_compact_avx2_impl::<false>(bytes, out) };
+    }
 }
 
-#[target_feature(enable = "avx2,pclmulqdq")]
-unsafe fn scan_compact_avx2_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &mut CompactIndex) {
+#[target_feature(enable = "avx2,pclmulqdq,bmi1,popcnt")]
+unsafe fn scan_compact_avx2_bmi<const WITH_BRACES: bool>(bytes: &[u8], out: &mut CompactIndex) {
+    // SAFETY: target features established by wrapper contract.
+    unsafe { scan_compact_avx2_impl::<WITH_BRACES>(bytes, out) };
+}
+
+#[inline(always)]
+unsafe fn scan_compact_avx2_impl<const WITH_BRACES: bool>(bytes: &[u8], out: &mut CompactIndex) {
     if WITH_BRACES {
         out.reset_for_len(bytes.len());
     } else {
         out.reset_light_for_len(bytes.len());
     }
-    if bytes.is_empty() {
-        return;
-    }
+    out.tokens.reserve(bytes.len() + 64);
+    let tok_base = out.tokens.as_mut_ptr();
+    let mut tok_tail = tok_base;
 
     // SAFETY: AVX2 established by caller.
     let tables = unsafe { Tables::new() };
@@ -324,13 +342,16 @@ unsafe fn scan_compact_avx2_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &mu
         } else {
             out.push_light_word_masks(toggle, str_bs, ctrl);
         }
-        // SAFETY: AVX2 established by caller.
+        // SAFETY: AVX2 established by caller and `tokens` pre-reserved `bytes.len() + 64`.
         unsafe {
-            write_indices_avx2(&mut out.tokens, at as u32, tokens_mask);
+            write_indices_avx2_ptr(&mut tok_tail, at as u32, tokens_mask);
         }
 
         at += BLOCK;
     }
+
+    // SAFETY: `tok_tail` wrote within pre-reserved capacity.
+    unsafe { out.tokens.set_len(tok_tail.offset_from(tok_base) as usize) };
 
     if non_ascii_acc != 0 {
         out.has_non_ascii = true;
@@ -351,10 +372,11 @@ unsafe fn scan_compact_avx2_mode<const WITH_BRACES: bool>(bytes: &[u8], out: &mu
 /// Caller must ensure `super::has_avx2_pclmulqdq()` is true.
 #[target_feature(enable = "avx2,pclmulqdq")]
 pub unsafe fn scan_bitmasks_avx2_into(bytes: &[u8], out: &mut super::CompactBitmasks) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if bytes.len() < 64 {
+        super::scan_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
 
     // SAFETY: AVX2 established by caller.
     let tables = unsafe { Tables::new() };
@@ -418,12 +440,29 @@ pub unsafe fn scan_bitmasks_avx2_into(bytes: &[u8], out: &mut super::CompactBitm
 /// Caller must ensure `super::has_avx2_pclmulqdq()` is true and `bytes.len() <= u32::MAX as usize`.
 #[target_feature(enable = "avx2,pclmulqdq")]
 pub unsafe fn scan_tokens_only_avx2_into(bytes: &[u8], out: &mut CompactIndex) {
-    out.reset_tokens_only_for_len(bytes.len());
-    if bytes.is_empty() {
-        out.finish_bs_sentinel();
-        out.write_token_sentinel(0);
+    if bytes.len() < 64 {
+        super::scan_tokens_only_scalar_into(bytes, out);
         return;
     }
+    if crate::detect::bmi2_popcnt() {
+        // SAFETY: AVX2 + PCLMULQDQ + BMI1 + POPCNT verified by runtime probes.
+        unsafe { scan_tokens_only_avx2_bmi(bytes, out) };
+    } else {
+        // SAFETY: AVX2 + PCLMULQDQ established by caller.
+        unsafe { scan_tokens_only_avx2_impl(bytes, out) };
+    }
+}
+
+#[target_feature(enable = "avx2,pclmulqdq,bmi1,popcnt")]
+unsafe fn scan_tokens_only_avx2_bmi(bytes: &[u8], out: &mut CompactIndex) {
+    unsafe { scan_tokens_only_avx2_impl(bytes, out) };
+}
+
+#[inline(always)]
+unsafe fn scan_tokens_only_avx2_impl(bytes: &[u8], out: &mut CompactIndex) {
+    out.reset_tokens_only_for_len(bytes.len());
+    let tok_base = out.tokens.as_mut_ptr();
+    let mut tok_tail = tok_base;
 
     // SAFETY: AVX2 established by caller.
     let tables = unsafe { Tables::new() };
@@ -462,10 +501,13 @@ pub unsafe fn scan_tokens_only_avx2_into(bytes: &[u8], out: &mut CompactIndex) {
             bs_acc |= str_bs;
             out.push_bs_positions(at as u32, str_bs);
         }
-        // SAFETY: AVX2 established by caller.
-        unsafe { write_indices_avx2(&mut out.tokens, at as u32, tokens_mask) };
+        // SAFETY: AVX2 established by caller and `tokens` pre-reserved `bytes.len() + 66`.
+        unsafe { write_indices_avx2_ptr(&mut tok_tail, at as u32, tokens_mask) };
         at += BLOCK;
     }
+
+    // SAFETY: `tok_tail` wrote within pre-reserved capacity.
+    unsafe { out.tokens.set_len(tok_tail.offset_from(tok_base) as usize) };
 
     out.has_backslash = bs_acc != 0;
     out.has_ctrl_error = ctrl_acc != 0;
@@ -486,10 +528,11 @@ pub unsafe fn scan_tokens_only_avx2_into(bytes: &[u8], out: &mut CompactIndex) {
 /// Caller must ensure `super::has_avx2_pclmulqdq()` is true.
 #[target_feature(enable = "avx2,pclmulqdq")]
 pub unsafe fn scan_slim_bitmasks_avx2_into(bytes: &[u8], out: &mut SlimBitmasks) {
-    out.reset_for_len(bytes.len());
-    if bytes.is_empty() {
+    if bytes.len() < 64 {
+        super::scan_slim_bitmasks_scalar_into(bytes, out);
         return;
     }
+    out.reset_for_len(bytes.len());
 
     // SAFETY: AVX2 established by caller.
     let tables = unsafe { Tables::new() };

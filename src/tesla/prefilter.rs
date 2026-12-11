@@ -443,14 +443,46 @@ impl NibblePrefilter {
         let n = self.needle.len();
         let max_off = self.idx0.max(self.idx1);
         let limit = hay.len() - max_off;
-        // SAFETY: AVX2 enabled; `at + 32 + max_off <= hay.len()`.
+        // SAFETY: AVX2 enabled; `at + width + max_off <= hay.len()`.
         unsafe {
+            let p0 = hay.as_ptr().add(self.idx0);
+            let p1 = hay.as_ptr().add(self.idx1);
             let k0 = _mm256_set1_epi8(self.b0 as i8);
             let k1 = _mm256_set1_epi8(self.b1 as i8);
             let mut at = 0usize;
+            while at + 64 <= limit {
+                let eq0 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(p0.add(at) as *const __m256i), k0),
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(p1.add(at) as *const __m256i), k1),
+                );
+                let eq1 = _mm256_and_si256(
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(p0.add(at + 32) as *const __m256i), k0),
+                    _mm256_cmpeq_epi8(_mm256_loadu_si256(p1.add(at + 32) as *const __m256i), k1),
+                );
+                let any = _mm256_or_si256(eq0, eq1);
+                if (_mm256_movemask_epi8(any) as u32) != 0 {
+                    let mut m0 = _mm256_movemask_epi8(eq0) as u32;
+                    while m0 != 0 {
+                        let pos = at + m0.trailing_zeros() as usize;
+                        if self.confirm_at(hay, pos) {
+                            return Some(pos);
+                        }
+                        m0 &= m0.wrapping_sub(1);
+                    }
+                    let mut m1 = _mm256_movemask_epi8(eq1) as u32;
+                    while m1 != 0 {
+                        let pos = at + 32 + m1.trailing_zeros() as usize;
+                        if self.confirm_at(hay, pos) {
+                            return Some(pos);
+                        }
+                        m1 &= m1.wrapping_sub(1);
+                    }
+                }
+                at += 64;
+            }
             while at + 32 <= limit {
-                let v0 = _mm256_loadu_si256(hay.as_ptr().add(at + self.idx0) as *const __m256i);
-                let v1 = _mm256_loadu_si256(hay.as_ptr().add(at + self.idx1) as *const __m256i);
+                let v0 = _mm256_loadu_si256(p0.add(at) as *const __m256i);
+                let v1 = _mm256_loadu_si256(p1.add(at) as *const __m256i);
                 let eq = _mm256_and_si256(_mm256_cmpeq_epi8(v0, k0), _mm256_cmpeq_epi8(v1, k1));
                 let mut m = _mm256_movemask_epi8(eq) as u32;
                 while m != 0 {
@@ -650,8 +682,25 @@ unsafe fn is_ascii_avx512(bytes: &[u8]) -> bool {
     unsafe {
         let mut acc = _mm512_setzero_si512();
         let mut at = 0usize;
+        let ptr = bytes.as_ptr();
+        while at + 256 <= bytes.len() {
+            let p = ptr.add(at);
+            let o0 = _mm512_or_si512(
+                _mm512_loadu_si512(p as *const __m512i),
+                _mm512_loadu_si512(p.add(64) as *const __m512i),
+            );
+            let o1 = _mm512_or_si512(
+                _mm512_loadu_si512(p.add(128) as *const __m512i),
+                _mm512_loadu_si512(p.add(192) as *const __m512i),
+            );
+            let chunk = _mm512_or_si512(o0, o1);
+            if _mm512_movepi8_mask(chunk) != 0 {
+                return false;
+            }
+            at += 256;
+        }
         while at + 64 <= bytes.len() {
-            let v = _mm512_loadu_si512(bytes.as_ptr().add(at) as *const __m512i);
+            let v = _mm512_loadu_si512(ptr.add(at) as *const __m512i);
             acc = _mm512_or_si512(acc, v);
             at += 64;
         }
@@ -676,8 +725,25 @@ unsafe fn is_ascii_avx2(bytes: &[u8]) -> bool {
     unsafe {
         let mut acc = _mm256_setzero_si256();
         let mut at = 0usize;
+        let ptr = bytes.as_ptr();
+        while at + 128 <= bytes.len() {
+            let p = ptr.add(at);
+            let o0 = _mm256_or_si256(
+                _mm256_loadu_si256(p as *const __m256i),
+                _mm256_loadu_si256(p.add(32) as *const __m256i),
+            );
+            let o1 = _mm256_or_si256(
+                _mm256_loadu_si256(p.add(64) as *const __m256i),
+                _mm256_loadu_si256(p.add(96) as *const __m256i),
+            );
+            let chunk = _mm256_or_si256(o0, o1);
+            if _mm256_movemask_epi8(chunk) != 0 {
+                return false;
+            }
+            at += 128;
+        }
         while at + 32 <= bytes.len() {
-            let v = _mm256_loadu_si256(bytes.as_ptr().add(at) as *const __m256i);
+            let v = _mm256_loadu_si256(ptr.add(at) as *const __m256i);
             acc = _mm256_or_si256(acc, v);
             at += 32;
         }
@@ -702,8 +768,25 @@ unsafe fn is_ascii_sse2(bytes: &[u8]) -> bool {
     unsafe {
         let mut acc = _mm_setzero_si128();
         let mut at = 0usize;
+        let ptr = bytes.as_ptr();
+        while at + 64 <= bytes.len() {
+            let p = ptr.add(at);
+            let o0 = _mm_or_si128(
+                _mm_loadu_si128(p as *const __m128i),
+                _mm_loadu_si128(p.add(16) as *const __m128i),
+            );
+            let o1 = _mm_or_si128(
+                _mm_loadu_si128(p.add(32) as *const __m128i),
+                _mm_loadu_si128(p.add(48) as *const __m128i),
+            );
+            let chunk = _mm_or_si128(o0, o1);
+            if _mm_movemask_epi8(chunk) != 0 {
+                return false;
+            }
+            at += 64;
+        }
         while at + 16 <= bytes.len() {
-            let v = _mm_loadu_si128(bytes.as_ptr().add(at) as *const __m128i);
+            let v = _mm_loadu_si128(ptr.add(at) as *const __m128i);
             acc = _mm_or_si128(acc, v);
             at += 16;
         }
@@ -721,8 +804,18 @@ fn is_ascii_neon(bytes: &[u8]) -> bool {
     unsafe {
         let mut acc = vdupq_n_u8(0);
         let mut at = 0usize;
+        let ptr = bytes.as_ptr();
+        while at + 64 <= bytes.len() {
+            let p = ptr.add(at);
+            let o0 = vorrq_u8(vld1q_u8(p), vld1q_u8(p.add(16)));
+            let o1 = vorrq_u8(vld1q_u8(p.add(32)), vld1q_u8(p.add(48)));
+            if vmaxvq_u8(vorrq_u8(o0, o1)) >= 0x80 {
+                return false;
+            }
+            at += 64;
+        }
         while at + 16 <= bytes.len() {
-            let v = vld1q_u8(bytes.as_ptr().add(at));
+            let v = vld1q_u8(ptr.add(at));
             acc = vorrq_u8(acc, v);
             at += 16;
         }
@@ -738,9 +831,29 @@ fn is_ascii_wasm(bytes: &[u8]) -> bool {
     use core::arch::wasm32::*;
     let mut acc = u8x16_splat(0);
     let mut at = 0usize;
+    let ptr = bytes.as_ptr();
+    while at + 64 <= bytes.len() {
+        // SAFETY: `at + 64 <= bytes.len()`.
+        let chunk = unsafe {
+            let p = ptr.add(at);
+            let o0 = v128_or(
+                v128_load(p as *const v128),
+                v128_load(p.add(16) as *const v128),
+            );
+            let o1 = v128_or(
+                v128_load(p.add(32) as *const v128),
+                v128_load(p.add(48) as *const v128),
+            );
+            v128_or(o0, o1)
+        };
+        if u8x16_bitmask(chunk) != 0 {
+            return false;
+        }
+        at += 64;
+    }
     while at + 16 <= bytes.len() {
         // SAFETY: `at + 16 <= bytes.len()`.
-        let v = unsafe { v128_load(bytes.as_ptr().add(at) as *const v128) };
+        let v = unsafe { v128_load(ptr.add(at) as *const v128) };
         acc = v128_or(acc, v);
         at += 16;
     }

@@ -307,9 +307,19 @@ mod x86 {
         unsafe { __cpuid(1) }.ecx & (1 << 1) != 0
     }
 
+    /// Maximum basic CPUID leaf supported by this CPU.
+    #[inline]
+    #[allow(unused_unsafe)]
+    fn max_basic_leaf() -> u32 {
+        unsafe { __cpuid(0) }.eax
+    }
+
     /// `CPUID.(EAX=7, ECX=0):EBX[29]`: the SHA extensions.
     #[allow(unused_unsafe)]
     pub(super) fn sha() -> bool {
+        if max_basic_leaf() < 7 {
+            return false;
+        }
         unsafe { __cpuid_count(7, 0) }.ebx & (1 << 29) != 0
     }
 
@@ -335,6 +345,9 @@ mod x86 {
     /// needs on top of the CPU feature.
     #[allow(unused_unsafe)]
     pub(super) fn avx2() -> bool {
+        if max_basic_leaf() < 7 {
+            return false;
+        }
         let leaf1 = unsafe { __cpuid(1) };
         let osxsave = leaf1.ecx & (1 << 27) != 0;
         let avx = leaf1.ecx & (1 << 28) != 0;
@@ -355,6 +368,9 @@ mod x86 {
     #[cfg(target_arch = "x86_64")]
     #[allow(unused_unsafe)]
     pub(super) fn avx512bw() -> bool {
+        if max_basic_leaf() < 7 {
+            return false;
+        }
         let leaf1 = unsafe { __cpuid(1) };
         let osxsave = leaf1.ecx & (1 << 27) != 0;
         let avx = leaf1.ecx & (1 << 28) != 0;
@@ -373,6 +389,9 @@ mod x86 {
     /// `CPUID` check for hardware `popcnt`, `bmi1`, `bmi2`, and `lzcnt`.
     #[allow(unused_unsafe)]
     pub(super) fn bmi2_popcnt() -> bool {
+        if max_basic_leaf() < 7 {
+            return false;
+        }
         let leaf1 = unsafe { __cpuid(1) };
         let popcnt = leaf1.ecx & (1 << 23) != 0;
         let leaf7 = unsafe { __cpuid_count(7, 0) }.ebx;
@@ -478,36 +497,46 @@ mod x86 {
             && unsafe { __cpuid(0x8000_0001) }.ecx & (1 << 5) != 0;
 
         let e1 = leaf1.ecx;
-        let e7 = unsafe { __cpuid_count(7, 0) };
+        let (e7_eax, e7_ebx, e7_ecx) = if vendor.eax >= 7 {
+            let r = unsafe { __cpuid_count(7, 0) };
+            (r.eax, r.ebx, r.ecx)
+        } else {
+            (0, 0, 0)
+        };
         let v3 = e1 & (1 << 9) != 0       // SSSE3
             && e1 & (1 << 19) != 0        // SSE4.1
             && e1 & (1 << 20) != 0        // SSE4.2
+            && e1 & (1 << 23) != 0        // POPCNT
             && e1 & (1 << 12) != 0        // FMA
             && e1 & (1 << 22) != 0        // MOVBE
             && e1 & (1 << 29) != 0        // F16C
             && e1 & (1 << 26) != 0        // XSAVE
             && e1 & (1 << 28) != 0        // AVX
-            && e7.ebx & (1 << 3) != 0     // BMI1
-            && e7.ebx & (1 << 5) != 0     // AVX2
-            && e7.ebx & (1 << 8) != 0     // BMI2
+            && e7_ebx & (1 << 3) != 0     // BMI1
+            && e7_ebx & (1 << 5) != 0     // AVX2
+            && e7_ebx & (1 << 8) != 0     // BMI2
             && lzcnt
             && ymm_saved;
 
-        let e7s1 = unsafe { __cpuid_count(7, 1) };
-        let zen_avx512 = e7.ebx & (1 << 16) != 0    // AVX512F
-            && e7.ebx & (1 << 17) != 0    // AVX512DQ
-            && e7.ebx & (1 << 28) != 0    // AVX512CD
-            && e7.ebx & (1 << 30) != 0    // AVX512BW
-            && e7.ebx & (1 << 31) != 0    // AVX512VL
-            && e7.ecx & (1 << 1) != 0     // AVX512VBMI
-            && e7.ecx & (1 << 6) != 0     // AVX512VBMI2
-            && e7.ecx & (1 << 8) != 0     // GFNI
-            && e7.ecx & (1 << 9) != 0     // VAES
-            && e7.ecx & (1 << 10) != 0    // VPCLMULQDQ
-            && e7.ecx & (1 << 11) != 0    // AVX512VNNI
-            && e7.ecx & (1 << 12) != 0    // AVX512BITALG
-            && e7.ecx & (1 << 14) != 0    // AVX512VPOPCNTDQ
-            && e7s1.eax & (1 << 5) != 0   // AVX512BF16
+        let e7s1_eax = if vendor.eax >= 7 && e7_eax >= 1 {
+            unsafe { __cpuid_count(7, 1) }.eax
+        } else {
+            0
+        };
+        let zen_avx512 = e7_ebx & (1 << 16) != 0    // AVX512F
+            && e7_ebx & (1 << 17) != 0    // AVX512DQ
+            && e7_ebx & (1 << 28) != 0    // AVX512CD
+            && e7_ebx & (1 << 30) != 0    // AVX512BW
+            && e7_ebx & (1 << 31) != 0    // AVX512VL
+            && e7_ecx & (1 << 1) != 0     // AVX512VBMI
+            && e7_ecx & (1 << 6) != 0     // AVX512VBMI2
+            && e7_ecx & (1 << 8) != 0     // GFNI
+            && e7_ecx & (1 << 9) != 0     // VAES
+            && e7_ecx & (1 << 10) != 0    // VPCLMULQDQ
+            && e7_ecx & (1 << 11) != 0    // AVX512VNNI
+            && e7_ecx & (1 << 12) != 0    // AVX512BITALG
+            && e7_ecx & (1 << 14) != 0    // AVX512VPOPCNTDQ
+            && e7s1_eax & (1 << 5) != 0   // AVX512BF16
             && zmm_saved;
 
         super::CpuProfile {
@@ -651,6 +680,7 @@ mod tests {
         let std_v3 = std::is_x86_feature_detected!("ssse3")
             && std::is_x86_feature_detected!("sse4.1")
             && std::is_x86_feature_detected!("sse4.2")
+            && std::is_x86_feature_detected!("popcnt")
             && std::is_x86_feature_detected!("fma")
             && std::is_x86_feature_detected!("movbe")
             && std::is_x86_feature_detected!("f16c")

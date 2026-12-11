@@ -229,8 +229,18 @@ impl Manifest {
     /// Encode manifest into bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(16 + self.packs.len() * 32 + self.docs.len() * DocLoc::ENCODED_SIZE);
+        let packs_bytes: usize = self
+            .packs
+            .iter()
+            .map(|p| 22 + p.filename.len().min(u16::MAX as usize))
+            .sum();
+        let mut out = Vec::with_capacity(
+            MANIFEST_MAGIC.len()
+                + core::mem::size_of_val(&FORMAT_VERSION)
+                + 12
+                + packs_bytes
+                + self.docs.len() * DocLoc::ENCODED_SIZE,
+        );
         out.extend_from_slice(MANIFEST_MAGIC);
         out.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
         out.extend_from_slice(&(self.packs.len() as u32).to_le_bytes());
@@ -273,12 +283,20 @@ impl Manifest {
             return Err("unsupported manifest version");
         }
         let n_packs = u32_le(&b[12..16]) as usize;
-        let n_docs = u64_le(&b[16..24]) as usize;
+        let n_docs_u64 = u64_le(&b[16..24]);
+        let n_docs =
+            usize::try_from(n_docs_u64).map_err(|_| "manifest doc count exceeds address space")?;
         let mut pos = 24usize;
 
+        let min_pack_bytes = n_packs
+            .checked_mul(22)
+            .ok_or("manifest pack count overflow")?;
+        if b.len() - pos < min_pack_bytes {
+            return Err("manifest pack records truncated");
+        }
         let mut packs = Vec::with_capacity(n_packs);
         for _ in 0..n_packs {
-            if pos + 22 > b.len() {
+            if b.len() - pos < 22 {
                 return Err("manifest pack record truncated");
             }
             let pack_id = u32_le(&b[pos..pos + 4]);
@@ -287,7 +305,7 @@ impl Manifest {
             let content_crc32 = u32_le(&b[pos + 16..pos + 20]);
             let nlen = u16::from_le_bytes([b[pos + 20], b[pos + 21]]) as usize;
             pos += 22;
-            if pos + nlen > b.len() {
+            if b.len() - pos < nlen {
                 return Err("manifest pack filename truncated");
             }
             let filename = core::str::from_utf8(&b[pos..pos + nlen])
@@ -302,28 +320,27 @@ impl Manifest {
             });
         }
 
-        if pos + n_docs * DocLoc::ENCODED_SIZE > b.len() {
+        let docs_bytes = n_docs
+            .checked_mul(DocLoc::ENCODED_SIZE)
+            .ok_or("manifest doc count overflow")?;
+        if b.len() - pos < docs_bytes {
             return Err("manifest doc records truncated");
         }
         let mut docs = Vec::with_capacity(n_docs);
-        for _ in 0..n_docs {
-            let doc_id = u64_le(&b[pos..pos + 8]);
-            let pack_id = u32_le(&b[pos + 8..pos + 12]);
-            let offset = u64_le(&b[pos + 12..pos + 20]);
-            let length = u64_le(&b[pos + 20..pos + 28]);
-            let flags = b[pos + 28];
-            pos += 29;
+        let (doc_chunks, _) = b[pos..pos + docs_bytes].as_chunks::<{ DocLoc::ENCODED_SIZE }>();
+        for chunk in doc_chunks {
+            let (head, tail) = chunk.split_at(29);
             let mut ngram = [0u64; 8];
-            for slot in &mut ngram {
-                *slot = u64_le(&b[pos..pos + 8]);
-                pos += 8;
+            let (word_chunks, _) = tail.as_chunks::<8>();
+            for (slot, w) in ngram.iter_mut().zip(word_chunks) {
+                *slot = u64_le(w);
             }
             docs.push(DocLoc {
-                doc_id,
-                pack_id,
-                offset,
-                length,
-                flags,
+                doc_id: u64_le(&head[0..8]),
+                pack_id: u32_le(&head[8..12]),
+                offset: u64_le(&head[12..20]),
+                length: u64_le(&head[20..28]),
+                flags: head[28],
                 ngram,
             });
         }
@@ -365,20 +382,7 @@ pub fn prune_by_ngram_any(
     locs: &[DocLoc],
     queries: &[JsonSig512],
 ) -> (Vec<u32>, usize) {
-    if queries.is_empty() {
-        return (active, 0);
-    }
-    let mut pruned = 0usize;
-    let mut out = Vec::with_capacity(active.len());
-    for i in active {
-        let d = &locs[i as usize];
-        if d.sig().contains_any_query(queries) {
-            out.push(i);
-        } else {
-            pruned += 1;
-        }
-    }
-    (out, pruned)
+    super::ngram::prune_active_sigs(active, queries, |i| &locs[i as usize].ngram)
 }
 
 /// Cut surviving document runs into claimable [`Unit`]s up to [`UNIT_BYTES`],
@@ -397,6 +401,9 @@ pub fn cut_units(files: &[u32], bounds: &[u32], locs: &[DocLoc]) -> Vec<Unit> {
                 let f = &locs[files[k] as usize];
                 let f_end = f.offset.saturating_add(f.length);
                 if k > first {
+                    if f.offset < start {
+                        break;
+                    }
                     if f.offset.saturating_sub(end) >= u64::from(MAX_EXTENT_GAP) {
                         break;
                     }
@@ -432,14 +439,30 @@ impl PackPlan {
     #[must_use]
     pub fn build(manifest: &Manifest, active: &[u32]) -> Self {
         let np = manifest.packs.len();
-        let mut map = BTreeMap::new();
-        for (pos, p) in manifest.packs.iter().enumerate() {
-            map.insert(p.pack_id, pos as u32);
-        }
+        let dense = manifest
+            .packs
+            .iter()
+            .enumerate()
+            .all(|(i, p)| p.pack_id as usize == i);
+        let map = if dense {
+            None
+        } else {
+            let mut m = BTreeMap::new();
+            for (pos, p) in manifest.packs.iter().enumerate() {
+                m.insert(p.pack_id, pos as u32);
+            }
+            Some(m)
+        };
+        let lookup = |pid: u32| -> Option<usize> {
+            match &map {
+                None => ((pid as usize) < np).then_some(pid as usize),
+                Some(m) => m.get(&pid).map(|&pos| pos as usize),
+            }
+        };
         let mut counts = alloc::vec![0u32; np];
         for &di in active {
-            if let Some(&pos) = map.get(&manifest.docs[di as usize].pack_id) {
-                counts[pos as usize] += 1;
+            if let Some(pos) = lookup(manifest.docs[di as usize].pack_id) {
+                counts[pos] += 1;
             }
         }
         let mut bounds = alloc::vec![0u32; np + 1];
@@ -449,11 +472,16 @@ impl PackPlan {
         let mut files = alloc::vec![0u32; bounds[np] as usize];
         let mut fill = bounds[..np].to_vec();
         for &di in active {
-            if let Some(&pos) = map.get(&manifest.docs[di as usize].pack_id) {
-                let w = &mut fill[pos as usize];
+            if let Some(pos) = lookup(manifest.docs[di as usize].pack_id) {
+                let w = &mut fill[pos];
                 files[*w as usize] = di;
                 *w += 1;
             }
+        }
+        for p in 0..np {
+            let from = bounds[p] as usize;
+            let to = bounds[p + 1] as usize;
+            files[from..to].sort_unstable_by_key(|&di| manifest.docs[di as usize].offset);
         }
         let units = cut_units(&files, &bounds, &manifest.docs);
         Self {
@@ -539,5 +567,45 @@ mod tests {
 
         let (kept_all, pruned_none) = prune_by_ngram_any(alloc::vec![0, 1, 2, 3], &locs, &[]);
         assert_eq!((kept_all.as_slice(), pruned_none), (&[0, 1, 2, 3][..], 0));
+    }
+
+    #[test]
+    fn manifest_decode_rejects_corrupt_counts_and_cut_units_handles_unsorted() {
+        // Construct truncated manifest claiming n_packs = u32::MAX, n_docs = u64::MAX
+        let mut bad = Vec::new();
+        bad.extend_from_slice(MANIFEST_MAGIC);
+        bad.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bad.extend_from_slice(&u32::MAX.to_le_bytes());
+        bad.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Manifest::decode(&bad).is_err());
+
+        let mut bad_docs = Vec::new();
+        bad_docs.extend_from_slice(MANIFEST_MAGIC);
+        bad_docs.extend_from_slice(&FORMAT_VERSION.to_le_bytes());
+        bad_docs.extend_from_slice(&0u32.to_le_bytes());
+        bad_docs.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(Manifest::decode(&bad_docs).is_err());
+
+        // Unsorted offsets passed directly to cut_units must not underflow/panic.
+        let locs = alloc::vec![
+            DocLoc {
+                doc_id: 0,
+                pack_id: 0,
+                offset: 100,
+                length: 10,
+                flags: 0,
+                ngram: [0; 8],
+            },
+            DocLoc {
+                doc_id: 1,
+                pack_id: 0,
+                offset: 10,
+                length: 10,
+                flags: 0,
+                ngram: [0; 8],
+            },
+        ];
+        let units = cut_units(&[0, 1], &[0, 2], &locs);
+        assert_eq!(units.len(), 2);
     }
 }
