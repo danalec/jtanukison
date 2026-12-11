@@ -6,23 +6,23 @@ For full per-corpus tables, C++20/Rust harnesses, and 1-command reproduction aga
 
 - [jtanukison_vs_simdjson_experiments_vldb2019](https://github.com/danalec/jtanukison_vs_simdjson_experiments_vldb2019)
 
-### VLDB 2019 Head-to-Head Summary (Ryzen 9 7950X3D, Runtime-Dispatched AVX-512)
+### VLDB 2019 Head-to-Head Summary (CachyOS, AMD Ryzen 7 255, 10 Threads, Runtime-Dispatched AVX-512)
 
 | Workload | `jtanukison` | `simdjson v5.4.1` (`icelake`) | `serde_json` | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| Full DOM Parse (14-corpus geomean) | **`3.36 GB/s`** (`Tape`) | `3.76 GB/s` | `0.57 GB/s` | Beats `simdjson` on `random` (`4.61` vs `3.84`) & `marine_ik` (`1.88` vs `1.77`); `1.93x` VLDB19 Skylake (`1.74`) |
-| SIMD Minify (14-corpus geomean) | **`33.27 GB/s`** | `29.94 GB/s` | `—` | `1.11x` geomean; peaks at `47.53 GB/s` (`canada`) & `44.39 GB/s` (`mesh`, `1.61x`) |
-| Compact Serialize (14/14 sweep) | **`2.73 GB/s`** | `1.94 GB/s` | `1.22 GB/s` | **`1.41x`** vs `simdjson` (up to `2.31x`), **`2.24x`** vs `serde_json` (peak `10.18 GB/s`) |
-| `distinct_user_id` (`twitter.json`, 115 IDs) | **`8.74 GB/s`** (`Lazy+Choker`) | `9.26 GB/s` (`ondemand`) | `0.50 GB/s` | Beats `simdjson` DOM (`5.63 GB/s`, `1.55x`) & `serde_json` (`17.3x`) |
-| JSON Pointer (`twitter` / `citm`) | **`17.41` / `20.62 GB/s`** | `10.78` / `19.67 GB/s` | `—` | `LazyOndemand::at_pointer` leads `ondemand::at_pointer` (`1.62x` / `1.05x`) |
-| JSONPath `$.statuses[*].user.id_str` | **`13.20 GB/s`** (`Lazy`) | `—` | `—` | Built-in compiled RFC 9535 query (`5.00 GB/s` on `Tape`) |
-| 16T NDJSON (`400k` docs, stateless) | **`39.18` / `47.10 GB/s`** | `14.64 GB/s` (`iterate_many`) | `0.39 GB/s` (1T) | `JsonMask+extract` (`2.68x`) & `JsonMask::decides` (`3.22x`) vs 16T `simdjson` |
-| 16T NDJSON (`.tvj` Clustered-64K) | **`198.17 GB/s`** | `14.64 GB/s` | `—` | **`13.54x`** vs 16T `simdjson`; prunes `780/785` blocks (`0.26 MB` read on `ext4`) |
+| Full DOM Parse (14-corpus geomean) | **`2.88 GB/s`** (`Tape`) | `2.68 GB/s` | `0.53 GB/s` | **`1.07x`** geomean (wins `8/14`; peaks `6.67` `gsoc-2018`, `6.37` `github_events` `2.24x`); **`1.66x`** VLDB19 Skylake (`1.74`) |
+| SIMD Minify (14-corpus geomean) | **`26.76 GB/s`** | `19.76 GB/s` | `—` | **`1.35x`** geomean (wins `11/14`; peaks `44.60 GB/s` `canada`, `37.85` `mesh`) |
+| Compact Serialize (14-corpus geomean) | **`2.38 GB/s`** | `1.41 GB/s` | `1.05 GB/s` | **`1.69x`** vs `simdjson` (wins `11/14`, up to `3.46x`), **`2.27x`** vs `serde_json` (`14/14`, peak `10.12 GB/s`) |
+| `distinct_user_id` (`twitter.json`, 115 IDs) | **`8.26 GB/s`** (`Lazy+Choker`) | `8.92 GB/s` (`ondemand`) | `0.57 GB/s` | Beats `simdjson` DOM (`4.92 GB/s`, `1.68x`) & `serde_json` (`14.5x`) |
+| JSON Pointer (`twitter` / `citm`) | **`15.90` / `19.43 GB/s`** | `10.02` / `15.62 GB/s` | `—` | `LazyOndemand::at_pointer` leads `ondemand::at_pointer` (`1.59x` / `1.24x`) |
+| JSONPath `$.statuses[*].user.id_str` | **`12.26 GB/s`** (`Lazy`) | `—` | `—` | Built-in compiled RFC 9535 query (`4.81 GB/s` on `Tape`) |
+| 10T NDJSON (`400k` docs, stateless) | **`46.95` / `44.34 GB/s`** | `10.26 GB/s` (`iterate_many`) | `0.37 GB/s` (1T) | `JsonMask+extract` (`4.58x`) & `JsonMask::decides` (`4.32x`) vs 10T `simdjson` |
+| 10T NDJSON (`.tvj` Clustered-64K) | **`250.22 GB/s`** | `10.26 GB/s` | `—` | **`24.39x`** vs 10T `simdjson`; prunes `780/785` blocks (`0.26 MB` read on `tmpfs`) |
 
 ## Environment & Reproducibility
 
-- **CPU:** `AMD Ryzen 9 7950X3D 16-Core Processor` (`16` logical CPUs, runtime-dispatched x86_64 AVX-512BW/VBMI2)
-- **Toolchain:** `rustc 1.99.0 (b940084d7 2026-09-28)`, `release` profile (`lto = "thin"`, `codegen-units = 1`)
+- **OS / CPU:** `CachyOS` (`Linux 7.3.8-1-cachyos x86_64`, KVM), `AMD Ryzen 7 255 w/ Radeon 780M Graphics` (`5` cores / `10` logical CPUs, runtime-dispatched x86_64 AVX-512BW/VBMI2/VPCLMULQDQ, `tmpfs` `/tmp`)
+- **Toolchain:** `rustc 1.100.1 (20ddd0171 2026-11-25)`, `release` profile (`lto = "thin"`, `codegen-units = 1`)
 - **Source Footprint (`src/**/*.rs`, formatted):** `12,990` production LOC, `3,582` test LOC (`16,572` total)
 - **Commands:**
   ```bash
@@ -32,53 +32,53 @@ For full per-corpus tables, C++20/Rust harnesses, and 1-command reproduction aga
 
 ## Standard Corpora Reference
 
-Measured on x86_64 AVX-512BW/VBMI2 (runtime-dispatched):
+Measured on CachyOS (`AMD Ryzen 7 255`, x86_64 AVX-512BW/VBMI2, runtime-dispatched):
 
 | Operation | Measured Throughput | Scope |
 | :--- | :--- | :--- |
-| `parse_tape_into` (DOM) | `6.34 GB/s` (`twitter`), `8.28 GB/s` (`gsoc-2018`), `1.99 GB/s` (`marine_ik`) | 1T Stage 1 + 8B/word tape build |
-| `TapeValue::to_json_string` | `7.51 GB/s` (`twitter`), `8.94 GB/s` (`citm_catalog`), `12.59 GB/s` (`gsoc-2018`) | Zero-scan borrowed strings + `dtoa` + `to_bcd8` |
-| `minify_into` | `33.0–47.3 GB/s` across standard corpora | Raw-to-raw `VPCOMPRESSB` whitespace removal |
-| `LazyOndemand::at_pointer` | `17.8–19.8 GB/s` (`twitter` / `citm_catalog`) | Slim bitmask seek + JSON Pointer |
-| `tesla` (`16T`, `400k` docs / `51.21 MB`) | `52.49 GB/s` (`JsonMask::count_decided_lines`), `202.69 GB/s` (clustered `.tvj`) | Mask-first settlement / 64 KiB pruned blocks |
+| `parse_tape_into` (DOM) | `6.67 GB/s` (`gsoc-2018`), `6.37 GB/s` (`github_events`), `1.80 GB/s` (`marine_ik`) | 1T Stage 1 + 8B/word tape build |
+| `TapeValue::to_json_string` | `10.12 GB/s` (`gsoc-2018`), `5.66 GB/s` (`github_events`), `4.46 GB/s` (`twitter`) | Zero-scan borrowed strings + `dtoa` + `to_bcd8` |
+| `minify_into` | `44.60 GB/s` (`canada`), `37.85 GB/s` (`mesh`), `26.76 GB/s` (14-corpus geomean) | Raw-to-raw `VPCOMPRESSB` whitespace removal |
+| `LazyOndemand::at_pointer` | `15.90` / `19.43 GB/s` (`twitter` / `citm_catalog`) | Slim bitmask seek + JSON Pointer |
+| `tesla` (`10T`, `400k` docs / `51.21 MB`) | `46.95 GB/s` (`JsonMask + extract`), `250.22 GB/s` (clustered `.tvj`) | Mask-first settlement / 64 KiB pruned blocks |
 
 ## In-Repo `json_bench`
 
 | Corpus | Size | `scan` (Stage 1) | `scan_bitmasks` | `tape` (reused) | `flat` (reused) | `to_string` | `lazy-bm+choker` |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gltf` | `1,120,866 B` | `26.04 GB/s` (`0.04 ms`) | `17.13 GB/s` (`0.07 ms`) | `1.73 GB/s` (`0.65 ms`) | `0.57 GB/s` (`1.96 ms`) | `1.14 GB/s` (`0.98 ms`) | `5.46 GB/s` (`0.21 ms`) |
-| `safetensors` | `2,435,097 B` | `26.65 GB/s` (`0.09 ms`) | `17.49 GB/s` (`0.14 ms`) | `2.59 GB/s` (`0.94 ms`) | `0.73 GB/s` (`3.35 ms`) | `2.51 GB/s` (`0.97 ms`) | `2.47 GB/s` (`0.99 ms`) |
-| `tokenizer` | `1,507,611 B` | `26.70 GB/s` (`0.06 ms`) | `17.76 GB/s` (`0.08 ms`) | `2.76 GB/s` (`0.55 ms`) | `0.57 GB/s` (`2.64 ms`) | `2.33 GB/s` (`0.65 ms`) | `17.62 GB/s` (`0.09 ms`) |
-| `config` | `23,784 B` | `22.40 GB/s` (`0.00 ms`) | `16.38 GB/s` (`0.00 ms`) | `3.41 GB/s` (`0.01 ms`) | `0.81 GB/s` (`0.03 ms`) | `2.06 GB/s` (`0.01 ms`) | `—` |
+| `gltf` | `1,120,866 B` | `25.16 GB/s` (`0.04 ms`) | `16.05 GB/s` (`0.07 ms`) | `1.62 GB/s` (`0.69 ms`) | `0.54 GB/s` (`2.06 ms`) | `1.08 GB/s` (`1.04 ms`) | `5.04 GB/s` (`0.22 ms`) |
+| `safetensors` | `2,435,097 B` | `25.00 GB/s` (`0.10 ms`) | `15.90 GB/s` (`0.15 ms`) | `2.39 GB/s` (`1.02 ms`) | `0.67 GB/s` (`3.61 ms`) | `1.91 GB/s` (`1.28 ms`) | `2.30 GB/s` (`1.06 ms`) |
+| `tokenizer` | `1,507,611 B` | `25.05 GB/s` (`0.06 ms`) | `15.93 GB/s` (`0.09 ms`) | `2.46 GB/s` (`0.61 ms`) | `0.50 GB/s` (`3.04 ms`) | `1.85 GB/s` (`0.82 ms`) | `16.11 GB/s` (`0.09 ms`) |
+| `config` | `23,784 B` | `21.98 GB/s` (`0.00 ms`) | `15.72 GB/s` (`0.00 ms`) | `3.17 GB/s` (`0.01 ms`) | `0.80 GB/s` (`0.03 ms`) | `2.01 GB/s` (`0.01 ms`) | `—` |
 
 Additional `json_bench` stages (`arena` / `ondemand` / `to_string_pretty` / `scan_compact*`):
-- `gltf`: `scan_compact` `13.24 GB/s`, `scan_compact_light` `14.54 GB/s`, `parse (arena)` `0.39 GB/s`, `to_string_pretty` `0.82 GB/s`, `ondemand skip` `1.02 GB/s`, `ondemand threed` `0.91 GB/s`, `ondemand lazy+choker` `4.34 GB/s`.
-- `safetensors`: `scan_compact` `14.33 GB/s`, `scan_compact_light` `15.76 GB/s`, `parse (arena)` `0.41 GB/s`, `to_string_pretty` `1.56 GB/s`, `ondemand skip` `1.60 GB/s`, `ondemand safetensors` `1.09 GB/s`, `ondemand lazy+choker` `1.99 GB/s`.
-- `tokenizer`: `scan_compact` `14.79 GB/s`, `scan_compact_light` `16.73 GB/s`, `parse (arena)` `0.26 GB/s`, `to_string_pretty` `1.96 GB/s`, `ondemand skip` `1.58 GB/s`, `ondemand safetensors` `1.57 GB/s`, `ondemand lazy+choker` `13.11 GB/s`.
-- `config`: `scan_compact` `12.63 GB/s`, `scan_compact_light` `14.13 GB/s`, `parse (arena)` `0.53 GB/s`, `to_string_pretty` `1.56 GB/s`, `ondemand skip` `1.52 GB/s`.
+- `gltf`: `scan_compact` `12.51 GB/s`, `scan_compact_light` `13.63 GB/s`, `parse (arena)` `0.37 GB/s`, `to_string_pretty` `0.79 GB/s`, `ondemand skip` `0.98 GB/s`, `ondemand threed` `0.84 GB/s`, `ondemand lazy+choker` `3.99 GB/s`.
+- `safetensors`: `scan_compact` `13.04 GB/s`, `scan_compact_light` `14.53 GB/s`, `parse (arena)` `0.29 GB/s`, `to_string_pretty` `1.22 GB/s`, `ondemand skip` `1.52 GB/s`, `ondemand safetensors` `1.03 GB/s`, `ondemand lazy+choker` `1.86 GB/s`.
+- `tokenizer`: `scan_compact` `13.80 GB/s`, `scan_compact_light` `15.08 GB/s`, `parse (arena)` `0.23 GB/s`, `to_string_pretty` `1.50 GB/s`, `ondemand skip` `1.44 GB/s`, `ondemand safetensors` `1.44 GB/s`, `ondemand lazy+choker` `12.05 GB/s`.
+- `config`: `scan_compact` `12.76 GB/s`, `scan_compact_light` `13.88 GB/s`, `parse (arena)` `0.52 GB/s`, `to_string_pretty` `1.63 GB/s`, `ondemand skip` `1.43 GB/s`.
 
-## In-Repo `tesla_bench` (`400,000` docs, `51.21 MB`, `16` threads)
+## In-Repo `tesla_bench` (`400,000` docs, `51.21 MB`, `10` threads)
 
 | Benchmark | Time | Throughput | Notes |
 | :--- | ---: | ---: | :--- |
-| `1T NDJSON Tape full parse` | `48.54 ms` | `1.06 GB/s` | Single-thread baseline |
-| `16T Parallel NDJSON Tape parse` | `7.53 ms` | `6.80 GB/s` | 16-thread baseline |
-| `16T NibblePrefilter (line-first)` | `1.66 ms` | `30.89 GB/s` | `Di = 200.0x`, `hits = 2000` |
-| `16T JsonMask (mask-first) + Choker` | `1.13 ms` | `45.28 GB/s` | `hits = 2000` |
-| `16T JsonMask + anchored id` | `1.21 ms` | `42.20 GB/s` | `hits = 2000` |
-| `16T JsonMask decides (count only)` | `0.98 ms` | `52.49 GB/s` | `hits = 2000` |
-| `16T JsonMask alt+class decides` | `1.22 ms` | `42.03 GB/s` | `hits = 8368` |
-| `16T PerDoc Pruned (uniform 1/200)` | `3.76 ms` | `13.63 GB/s` | `398000/400000` pruned, `49.57 MB` read, `hits = 2000` |
-| `16T PerDoc Pruned (clustered burst)` | `1.82 ms` | `28.08 GB/s` | `398000/400000` pruned, `0.26 MB` read, `hits = 2000` |
-| `16T Block-64K Query (uniform)` | `1.58 ms` | `32.34 GB/s` | `1/782` pruned, `51.20 MB` read, `hits = 2000` |
-| `16T Clustered-64K Query (uniform)` | `0.25 ms` | `202.69 GB/s` | `780/785` pruned, `0.26 MB` read, `hits = 2000` |
-| `16T Clustered-64K OR Query (alt)` | `0.45 ms` | `112.60 GB/s` | `773/785` pruned, `0.68 MB` read, `hits = 5180` |
+| `1T NDJSON Tape full parse` | `69.71 ms` | `0.73 GB/s` | Single-thread baseline |
+| `10T Parallel NDJSON Tape parse` | `16.17 ms` | `3.17 GB/s` | 10-thread baseline |
+| `10T NibblePrefilter (line-first)` | `3.23 ms` | `15.87 GB/s` | `Di = 200.0x`, `hits = 2000` |
+| `10T JsonMask (mask-first) + Choker` | `1.59 ms` | `32.15 GB/s` | `hits = 2000` |
+| `10T JsonMask + anchored id` | `1.39 ms` | `36.78 GB/s` | `hits = 2000` |
+| `10T JsonMask decides (count only)` | `1.30 ms` | `39.34 GB/s` | `hits = 2000` |
+| `10T JsonMask alt+class decides` | `2.21 ms` | `23.21 GB/s` | `hits = 8368` |
+| `10T PerDoc Pruned (uniform 1/200)` | `6.02 ms` | `8.50 GB/s` | `398000/400000` pruned, `49.57 MB` read, `hits = 2000` |
+| `10T PerDoc Pruned (clustered burst)` | `3.09 ms` | `16.59 GB/s` | `398000/400000` pruned, `0.26 MB` read, `hits = 2000` |
+| `10T Block-64K Query (uniform)` | `2.63 ms` | `19.45 GB/s` | `1/782` pruned, `51.20 MB` read, `hits = 2000` |
+| `10T Clustered-64K Query (uniform)` | `0.28 ms` | `183.98 GB/s` | `780/785` pruned, `0.26 MB` read, `hits = 2000` |
+| `10T Clustered-64K OR Query (alt)` | `0.50 ms` | `101.82 GB/s` | `773/785` pruned, `0.68 MB` read, `hits = 5180` |
 
-**Manifest Scaling:** per-doc `37.20 MB` (`400,000` locs, `14.16 ms` decode, `311.8 ms` build) -> block `72.9 KB` (`782` locs, `0.002 ms` decode, `1T 257.6 ms` / `16T 41.1 ms` build); clustered block build `1T 356.5 ms` / `16T 144.0 ms` (`785` locs).
+**Manifest Scaling:** per-doc `37.20 MB` (`400,000` locs, `4.71 ms` decode, `426.0 ms` build) -> block `72.9 KB` (`782` locs, `0.010 ms` decode, `1T 374.2 ms` / `10T 110.2 ms` build); clustered block build `1T 614.8 ms` / `10T 238.7 ms` (`785` locs).
 
-## Pre- vs Post-Refactor Baseline Delta
+## Pre- vs Post-Refactor Baseline Delta (Historical Reference: Ryzen 9 7950X3D)
 
-| Metric | Pre-Refactor Baseline (`GB/s`) | Current (`GB/s`) | Delta |
+| Metric | Pre-Refactor Baseline (`GB/s`) | Post-Refactor on Same Host (`GB/s`) | Delta |
 | :--- | ---: | ---: | ---: |
 | `gltf` `scan` | `25.96` | `26.04` | `+0.3%` |
 | `gltf` `tape` | `1.80` | `1.73` | `-3.9%` |
