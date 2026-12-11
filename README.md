@@ -29,10 +29,10 @@ Fast, self-contained JSON engine written cleanly in `#![no_std]` + `alloc` Rust 
 
 ```toml
 # Default (with std helpers)
-jtanukison = "0.2"
+jtanukison = "0.2.2"
 
 # Bare-metal / no_std + alloc
-jtanukison = { version = "0.2", default-features = false }
+jtanukison = { version = "0.2.2", default-features = false }
 ```
 
 ## Quick Start
